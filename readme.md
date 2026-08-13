@@ -60,6 +60,7 @@ add_filter( 'secure_file_cookie', 'my_file_security', 10, 4 );
 function my_file_security( $args, $file_url, $is_logged_in, $current_user ) {
 	$dir  = $args['dir'];
 	$mins = $args['valid_minutes'];
+	$file = $args['file']; // the requested file name, e.g. 'thesis.pdf'.
 	$root = $dir[0]; // the first folder under the uploads folder.
 
 	if ( 'sites' === $root ) { // we only check for blog access.
@@ -96,6 +97,21 @@ function my_file_security( $args, $file_url, $is_logged_in, $current_user ) {
 	return $args;
 }
 
+```
+
+### Deciding per file instead of per folder
+
+The cookie is the whole point of this plugin: once issued it unlocks its folder without
+loading WordPress. That only works while access is a property of the folder.
+
+When the answer depends on the single file — a per-record permission, a consent flag, an
+expiry date — return `'valid_minutes' => 0`. No cookie is written and the filter runs
+again on the next request, WordPress boot included. Use `$args['file']` to know which
+file was asked for; `$args['dir']` never contains it.
+
+``` php
+$args['can_access']    = my_record_allows( $args['dir'], $args['file'] );
+$args['valid_minutes'] = 0; // never cache this in a folder cookie.
 ```
 
 ## Todos

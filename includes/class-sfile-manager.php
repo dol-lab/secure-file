@@ -185,7 +185,18 @@ class SFile_Manager {
 			 */
 			$args        = array(
 				'dir'           => $this->upload_subdir_arr,
+				/**
+				 * How long the cookie unlocks 'dir' without loading WordPress again.
+				 * Set it to 0 when the decision is per file rather than per folder:
+				 * no cookie is written and every request is filtered again.
+				 */
 				'valid_minutes' => 120,
+				/**
+				 * The requested file name, for filters that decide per file. The cookie
+				 * only ever keys on folders (see SFile_Cookie::get_client_cookie), so a
+				 * filter reading this must also set 'valid_minutes' => 0.
+				 */
+				'file'          => $this->filename,
 				/**
 				 * If you don't define a hook, you can not access any file.
 				 * So if there is an error files are not accidentally served.
@@ -218,7 +229,16 @@ class SFile_Manager {
 
 			$this->logger->log( $args['message'] );
 
-			$this->f_cookie->make_cookie( $args['dir'], $args['valid_minutes'] );
+			/**
+			 * A cookie unlocks a whole folder for everything that follows, so a filter
+			 * that decided per file must be able to refuse one: 0 minutes means "ask me
+			 * again next time" rather than "a cookie that is already expired".
+			 */
+			if ( (int) $args['valid_minutes'] > 0 ) {
+				$this->f_cookie->make_cookie( $args['dir'], $args['valid_minutes'] );
+			} else {
+				$this->logger->log( 'No cookie: the filter decides this file on every request.' );
+			}
 			/**
 			 * The user does not have a valid cookie
 			 */
