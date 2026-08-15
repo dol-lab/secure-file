@@ -114,6 +114,23 @@ $args['can_access']    = my_record_allows( $args['dir'], $args['file'] );
 $args['valid_minutes'] = 0; // never cache this in a folder cookie.
 ```
 
+## What a refused request looks like
+
+The answer follows the request. A refusal (or a missing file) is an error page, except for
+image extensions (jpg, jpeg, png, gif, webp, avif, bmp): a sentence inside an `<img>` tag
+is just a broken icon, so those get a picture with the padlock, the status code and the
+same message, drawn as SVG per request (`SFile_Error_Image`, ~1 KB). Status stays real
+(403/404), `Cache-Control: no-store` keeps a refusal from outliving its reason.
+
+To serve your own file instead (branded, or raster for clients without SVG), define it in
+`wp-config.php`. A filter is no option, refusals happen before WordPress is loaded.
+
+``` php
+define( 'SFILE_ERROR_IMAGE', WP_CONTENT_DIR . '/no-access.png' );
+```
+
+It is served as-is, without a message. If it is unreadable, the generated image is used.
+
 ## Todos
  * Review it, try to hack it! :)
  * Automatically write a random salt to file on installation (via.[WP-Api](https://api.wordpress.org/secret-key/1.1/salt/))

@@ -35,19 +35,11 @@ class SFile_Manager {
 	private $filename;
 
 	/**
-	 * Describes what the users gets, when she is not allowed to see a file.
-	 * Can be 'message' or 'image'.
-	 *
-	 * @var [type]
-	 */
-	private $user_error;
-
-	/**
-	 * The default error image.
+	 * Absolute path of the SFILE_ERROR_IMAGE file, '' when the placeholder is generated.
 	 *
 	 * @var string
 	 */
-	private $error_image; // set with setter.
+	private $error_image;
 
 	/**
 	 * The WordPress Upload directory.
@@ -86,17 +78,14 @@ class SFile_Manager {
 	 * UPLOADS in wp_config (maybe), relative to ABSPATH: define( 'UPLOADS', 'wp-content/media' ).
 	 *
 	 * @param string $abs_path The absolute path to the requested file.
-	 * @param string $user_error can be either 'image' or 'message'.
 	 */
-	public function __construct( $abs_path, $user_error = 'message' ) {
+	public function __construct( $abs_path ) {
 
 		require_once 'class-sfile-logger.php';
 
 		$this->logger = new SFile_Logger( $this );
 
-		$this->user_error = $user_error;
-
-		$this->error_image = dirname( __DIR__ ) . '/no-access.jpg';
+		$this->error_image = $this->find_error_image();
 
 		/**
 		 * Having UPLOADS defined does not really make sense with this. Plugin Security revolves around subfolders.
@@ -116,14 +105,21 @@ class SFile_Manager {
 		$relative_path    = ltrim( str_replace( '..', '', $abs_path ), '/' );
 		$constructed_path = rtrim( self::$upload_dir, '/' ) . '/' . $relative_path;
 
+		// Known before the path is vetted, because go_away() needs it to pick its answer.
+		$this->filename = basename( $relative_path );
+
 		// 2. Normalize: resolve canonical paths.
 		$normalized_target_dir = realpath( rtrim( self::$upload_dir, '/' ) );
 		$normalized_file_path  = realpath( $constructed_path );
 
 		// 3. Sanitize: Validate boundaries using strict suffix checking.
 		// Ensure the directory check explicitly prevents partial match vulnerabilities (e.g. /uploads_malicious/).
-		if ( false === $normalized_target_dir || false === $normalized_file_path ) {
-			$this->go_away( 'Invalid file path requested.', 403 );
+		if ( false === $normalized_target_dir ) {
+			$this->go_away( 'The uploads directory does not exist.', 500 );
+		}
+		// realpath() also fails for a path that is simply not there, which is a 404 and not a refusal.
+		if ( false === $normalized_file_path ) {
+			$this->go_away( '404 &#8212; File not found: ' . $this->filename, 404 );
 		}
 
 		$secured_target_dir = rtrim( $normalized_target_dir, DIRECTORY_SEPARATOR ) . DIRECTORY_SEPARATOR;
@@ -134,8 +130,7 @@ class SFile_Manager {
 		// 4. Use: Assigned the completely vetted file.
 		$this->abs_path = $normalized_file_path;
 
-		$arr_path       = explode( '/', $relative_path );
-		$this->filename = end( $arr_path );
+		$arr_path = explode( '/', $relative_path );
 
 		if ( ! is_file( $this->abs_path ) ) {
 			$this->go_away( '404 &#8212; File not found: ' . $this->filename, 404 );
@@ -217,14 +212,15 @@ class SFile_Manager {
 			);
 
 			if ( ! isset( $args['can_access'] ) ) {
+				// A broken filter is a server-side fault, not a refusal: 500, so it shows up as one.
 				$msg = 'Trying to access ' . $this->filename . ". Something went wrong with the filter 'secure_file_cookie'. The key 'can_access' needs to be defined.";
-				$this->logger->log( $msg );
-				$this->go_away( $msg . $this->filename );
-
+				$this->go_away( $msg, 500 );
 			}
 
 			if ( ! $args['can_access'] ) {
-				$this->go_away( $args['message'] );
+				// A refusal is a 403, not the 500 wp_die() defaults to: the request was
+				// understood and answered, and monitoring should not read it as a bug.
+				$this->go_away( $args['message'], 403 );
 			}
 
 			$this->logger->log( $args['message'] );
@@ -250,29 +246,27 @@ class SFile_Manager {
 
 
 	/**
-	 * Gives an error (image/site) to the user.
+	 * Refuses the request: an error page, or the placeholder image if an image was asked for.
 	 *
 	 * @param string $html_msg the message the user receives, make sure it is safe.
-	 * @param string $header the status header (like 404).
+	 * @param int    $status the status code to answer with (like 404).
 	 * @return void
 	 */
-	private function go_away( $html_msg = '', $header = '' ) {
-
-		if ( 'image' === $this->user_error ) {
-
-			if ( 0 === strpos( $this->error_image, 'http://' ) ) {
-				echo "<img src='" . esc_url( $this->error_image ) . "' />";
-			} else {
-				$server = new ServeFile( $this->error_image );
-				$server->serve();
-			}
-			die();
-		}
+	private function go_away( $html_msg = '', $status = 403 ) {
 
 		$this->logger->log( $html_msg, 'go_away' );
 
-		if ( $header ) {
-			header( StatusCodes::httpHeaderFor( $header ) );
+		header( StatusCodes::httpHeaderFor( $status ) );
+
+		/**
+		 * The answer follows what was requested: a sentence inside an <img> tag is a broken
+		 * icon and tells the user nothing, so image requests get an image, with the same
+		 * message drawn into it (see SFile_Error_Image).
+		 */
+		if ( $this->is_image_request() ) {
+			$image = new SFile_Error_Image( $status, $html_msg, $this->error_image );
+			$image->serve();
+			die();
 		}
 
 		if ( ! $html_msg ) {
@@ -280,9 +274,8 @@ class SFile_Manager {
 		}
 		if ( true === $this->wp_initialized ) {
 			// Pass the status code through to wp_die(), otherwise it defaults to 500.
-			$args = $header ? array( 'response' => (int) $header ) : array();
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- we want to allow HTML in the message.
-			wp_die( $html_msg, '', $args );
+			wp_die( $html_msg, '', array( 'response' => (int) $status ) );
 		} else {
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- we want to allow HTML in the message.
 			die( $html_msg );
@@ -290,17 +283,35 @@ class SFile_Manager {
 	}
 
 	/**
-	 * Instead of returning an error message (404 page) you can also return an error-image.
-	 * This coule be helpful for emails, so you still have an image-preview.
+	 * Whether the browser expects image bytes rather than a page.
 	 *
-	 * @todo: server-path vs. URL?!
-	 * @param [string] $img path to an image.
-	 * @return void
+	 * Decided by the requested extension: it is known before the file is vetted (and
+	 * even when the file does not exist), unlike a mime-type sniffed from disk.
+	 *
+	 * @return bool
 	 */
-	private function set_error_image( $img ) {
-		if ( 'image' !== $this->user_error ) {
-			$this->logger->log( "You set the error image but don't display it." );
+	private function is_image_request() {
+		$extension = strtolower( pathinfo( $this->filename, PATHINFO_EXTENSION ) );
+		return in_array( $extension, array( 'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp' ), true );
+	}
+
+	/**
+	 * An image file to serve instead of the generated one, e.g. a branded placeholder.
+	 *
+	 * A filter is not an option here: refusals happen before (and usually without)
+	 * WordPress, so the override has to be a constant from wp-config.php.
+	 *
+	 * @return string Absolute path, or '' to let SFile_Error_Image draw one.
+	 */
+	private function find_error_image() {
+		if ( ! defined( 'SFILE_ERROR_IMAGE' ) ) {
+			return '';
 		}
-		$this->error_image = $img;
+
+		if ( ! is_file( SFILE_ERROR_IMAGE ) || ! is_readable( SFILE_ERROR_IMAGE ) ) {
+			$this->logger->error( 'SFILE_ERROR_IMAGE is not a readable file: ' . SFILE_ERROR_IMAGE );
+			return '';
+		}
+		return SFILE_ERROR_IMAGE;
 	}
 }

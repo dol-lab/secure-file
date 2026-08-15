@@ -25,6 +25,7 @@ if ( isset( $_GET['sfile'] ) ) {
 	require_once 'includes/class-sfile-status-codes.php';
 	require_once 'includes/class-sfile-cookie.php';
 	require_once 'includes/class-sfile-serve.php';
+	require_once 'includes/class-sfile-error-image.php';
 	require_once 'includes/class-sfile-manager.php';
 
 	// phpcs:ignore WordPress.Security.ValidatedSanitizedInput,WordPress.Security.NonceVerification.Recommended -- runs without WordPress; sanitized via filter_input; nonce N/A (see top of file).

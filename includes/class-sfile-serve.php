@@ -1,4 +1,4 @@
-<?php 
+<?php
 /**
  * File serving for secure-file plugin.
  *
@@ -35,13 +35,22 @@ class ServeFile {
 	private $mime_detector;
 
 	/**
+	 * Whether the client may cache this response.
+	 *
+	 * @var bool
+	 */
+	private $cacheable;
+
+	/**
 	 * Serve or stream the file.
 	 *
 	 * @param string $abs_path Absolute path to the file.
+	 * @param bool   $cacheable False for placeholders served under another file's URL.
 	 */
-	public function __construct( $abs_path ) {
-		$this->abs_path = $abs_path;
-		$this->filesize = filesize( $this->abs_path );
+	public function __construct( $abs_path, $cacheable = true ) {
+		$this->abs_path  = $abs_path;
+		$this->cacheable = $cacheable;
+		$this->filesize  = filesize( $this->abs_path );
 
 		$map                 = new League\MimeTypeDetection\GeneratedExtensionToMimeTypeMap();
 		$this->mime_detector = new League\MimeTypeDetection\FinfoMimeTypeDetector( '', $map );
@@ -53,7 +62,9 @@ class ServeFile {
 	 * @return void
 	 */
 	public function serve() {
-		if ( isset( $_SERVER['HTTP_RANGE'] ) ) {
+		// A placeholder is never a range of the file the client asked for, so answer it whole:
+		// a 206 would also overwrite the refusal's status code.
+		if ( isset( $_SERVER['HTTP_RANGE'] ) && $this->cacheable ) {
 			$this->stream_file();
 		} else {
 			$this->output_headers( $this->filesize );
@@ -141,6 +152,11 @@ class ServeFile {
 		header( 'Content-Type: ' . $mimetype ); // always send this.
 		if ( $content_length ) {
 			header( 'Content-Length: ' . $content_length );
+		}
+
+		if ( ! $this->cacheable ) {
+			header( 'Cache-Control: no-store, max-age=0' );
+			return;
 		}
 
 		$last_modified = gmdate( 'D, d M Y H:i:s', @filemtime( $this->abs_path ) );
