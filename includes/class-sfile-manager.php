@@ -119,7 +119,7 @@ class SFile_Manager {
 		}
 		// realpath() also fails for a path that is simply not there, which is a 404 and not a refusal.
 		if ( false === $normalized_file_path ) {
-			$this->go_away( '404 &#8212; File not found: ' . $this->filename, 404 );
+			$this->go_away( '404 - File not found.', 404 );
 		}
 
 		$secured_target_dir = rtrim( $normalized_target_dir, DIRECTORY_SEPARATOR ) . DIRECTORY_SEPARATOR;
@@ -133,7 +133,7 @@ class SFile_Manager {
 		$arr_path = explode( '/', $relative_path );
 
 		if ( ! is_file( $this->abs_path ) ) {
-			$this->go_away( '404 &#8212; File not found: ' . $this->filename, 404 );
+			$this->go_away( '404 - File not found.', 404 );
 		}
 		array_pop( $arr_path );
 		$this->upload_subdir_arr = $arr_path; // the last element is the file.
@@ -213,7 +213,7 @@ class SFile_Manager {
 
 			if ( ! isset( $args['can_access'] ) ) {
 				// A broken filter is a server-side fault, not a refusal: 500, so it shows up as one.
-				$msg = 'Trying to access ' . $this->filename . ". Something went wrong with the filter 'secure_file_cookie'. The key 'can_access' needs to be defined.";
+				$msg = "Something went wrong with the filter 'secure_file_cookie'. The key 'can_access' needs to be defined.";
 				$this->go_away( $msg, 500 );
 			}
 
@@ -277,7 +277,9 @@ class SFile_Manager {
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- we want to allow HTML in the message.
 			wp_die( $html_msg, '', array( 'response' => (int) $status ) );
 		} else {
-			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- we want to allow HTML in the message.
+			header( 'Content-Type: text/plain; charset=utf-8' );
+			header( 'X-Content-Type-Options: nosniff' );
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- fixed pre-WordPress messages, served as non-sniffable plain text.
 			die( $html_msg );
 		}
 	}

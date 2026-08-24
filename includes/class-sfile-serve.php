@@ -161,10 +161,13 @@ class ServeFile {
 
 		$last_modified = gmdate( 'D, d M Y H:i:s', @filemtime( $this->abs_path ) );
 		$etag          = '"' . md5( $last_modified ) . '"';
-		header( 'Cache-Control: max-age=2592000, public' );
+		$max_age       = 2592000;
+		header( 'Cache-Control: private, max-age=' . $max_age );
+		// Authorization depends on the cookies, so no shared cache may reuse this response.
+		header( 'Vary: Cookie' );
 		header( "Last-Modified: $last_modified GMT" );
 		header( 'ETag: ' . $etag );
-		header( 'Expires: ' . gmdate( 'D, d M Y H:i:s', time() + 100000000 ) . ' GMT' );
+		header( 'Expires: ' . gmdate( 'D, d M Y H:i:s', time() + $max_age ) . ' GMT' );
 
 		// Support for Conditional GET - use stripslashes to avoid formatting.php dependency.
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- HTTP headers used only for cache comparison.
