@@ -67,11 +67,11 @@ class SFile_Cookie {
 	 */
 	public function has_valid_cookie() {
 
-		$cookie_username = self::extract_username( $_COOKIE );
-
-		if ( ! $cookie_username ) {
-			$cookie_username = $this->get_anon_user();
+		$owner = self::extract_owner( $_COOKIE );
+		if ( ! $owner ) {
+			$owner = self::get_anon_user();
 		}
+		$username = strtok( $owner, '|' ); // For the log: the session token stays out of it.
 
 		$cookie_key = self::find_cookie_key( $this->upload_subdir_arr, $_COOKIE );
 
@@ -80,15 +80,15 @@ class SFile_Cookie {
 			// A name like `pv_x[a]` makes PHP read an array.
 			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- checked for its format and signature.
 			$value = is_string( $_COOKIE[ $cookie_key ] ) ? $_COOKIE[ $cookie_key ] : '';
-			if ( self::is_valid( $value, $cookie_username, $cookie_key, $this->file_salt(), time() ) ) {
-				$this->logger->log( "Valid cookie [$cookie_key] found for user $cookie_username and dir: $readable_dir" );
+			if ( self::is_valid( $value, $owner, $cookie_key, $this->file_salt(), time() ) ) {
+				$this->logger->log( "Valid cookie [$cookie_key] found for user $username and dir: $readable_dir" );
 				return true;
 			} else {
 				$this->remove_client_cookie( $cookie_key );
 				$this->logger->log( "Your cookie [$cookie_key] was expired, malformed or signed for someone else. We destroyed it." );
 			}
 		}
-		$this->logger->log( "No valid cookie found for user '$cookie_username' and dir '$readable_dir'" );
+		$this->logger->log( "No valid cookie found for user '$username' and dir '$readable_dir'" );
 		return false;
 	}
 
@@ -106,8 +106,11 @@ class SFile_Cookie {
 
 		if ( is_user_logged_in() ) {
 			$username = wp_get_current_user()->data->user_login;
+			// The token read from the login cookie, as extract_owner() will read it on the fast path.
+			$owner = $username . '|' . wp_get_session_token();
 		} else {
-			$username = $this->get_anon_user();
+			$username = self::get_anon_user();
+			$owner    = $username;
 		}
 
 		$key_name = self::cookie_key( $dir );
@@ -116,7 +119,7 @@ class SFile_Cookie {
 			return;
 		}
 		$expire = time() + $valid_minutes * 60;
-		$value  = $expire . '.' . self::mac( $username, $key_name, $expire, $this->file_salt() );
+		$value  = $expire . '.' . self::mac( $owner, $key_name, $expire, $this->file_salt() );
 
 		$domain   = '';
 		$secure   = self::is_secure_request();
@@ -142,35 +145,35 @@ class SFile_Cookie {
 	 * Whether a cookie value is valid: `<expiry>.<mac>`, not expired, signed for this user and cookie name.
 	 *
 	 * @param string $value    The cookie value.
-	 * @param string $username The username of the login cookie, or the anonymous one.
+	 * @param string $owner    Who presents it: extract_owner(), or the anonymous user.
 	 * @param string $key_name The cookie name.
 	 * @param string $salt     The signing key.
 	 * @param int    $now      The current timestamp.
 	 * @return bool
 	 */
-	public static function is_valid( $value, $username, $key_name, $salt, $now ) {
+	public static function is_valid( $value, $owner, $key_name, $salt, $now ) {
 		$parts = explode( '.', $value, 2 );
 		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[0] ) || (int) $parts[0] < $now ) {
 			return false;
 		}
-		// The mac covers user, folder and expiry: changing any of them, or the cookie's owner, breaks it.
-		return hash_equals( self::mac( $username, $key_name, $parts[0], $salt ), $parts[1] );
+		// The mac covers owner, folder and expiry: changing any of them breaks it.
+		return hash_equals( self::mac( $owner, $key_name, $parts[0], $salt ), $parts[1] );
 	}
 
 	/**
-	 * The signature of a cookie: HMAC-SHA256 over user, cookie name and expiry.
+	 * The signature of a cookie: HMAC-SHA256 over owner, cookie name and expiry.
 	 *
 	 * Nothing in the cookie is secret, so it is signed, not encrypted. Cut to 128 bits and
 	 * base64url-encoded (22 characters), because every request to the host carries it.
 	 *
-	 * @param string     $username The username, or the anonymous one.
+	 * @param string     $owner    `<username>|<session token>`, or the anonymous user.
 	 * @param string     $key_name The cookie name, which names the folder.
 	 * @param int|string $expire   The expiry timestamp.
 	 * @param string     $salt     The signing key (FILE_SALT).
 	 * @return string
 	 */
-	public static function mac( $username, $key_name, $expire, $salt ) {
-		$raw = hash_hmac( 'sha256', $username . '|' . $key_name . '|' . $expire, $salt, true );
+	public static function mac( $owner, $key_name, $expire, $salt ) {
+		$raw = hash_hmac( 'sha256', $owner . '|' . $key_name . '|' . $expire, $salt, true );
 		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- cookie transport encoding.
 		return rtrim( strtr( base64_encode( substr( $raw, 0, 16 ) ), '+/', '-_' ), '=' );
 	}
@@ -306,19 +309,21 @@ class SFile_Cookie {
 	}
 
 	/**
-	 * The username in the wordpress_logged_in_* cookie, unverified: checking it needs the database.
+	 * Who the wordpress_logged_in_* cookie is for: `<username>|<session token>`, unverified, as checking
+	 * it needs the database. The token binds a folder cookie to the login it was minted for, so a
+	 * stolen one is useless next to a hand-made login cookie that only names its user.
 	 *
 	 * @param array $cookies The request's cookies.
-	 * @return string|false The username, or false.
+	 * @return string|false The owner, or false.
 	 */
-	public static function extract_username( array $cookies ) {
+	public static function extract_owner( array $cookies ) {
 		foreach ( $cookies as $key => $value ) {
 			if ( 'wordpress_logged_in_' === substr( $key, 0, 20 ) && is_string( $value ) ) {
 				$cookie_elements = explode( '|', $value );
 				if ( count( $cookie_elements ) !== 4 ) {
 					return false;
 				}
-				return $cookie_elements[0];
+				return $cookie_elements[0] . '|' . $cookie_elements[2]; // username|expiration|token|hmac.
 			}
 		}
 

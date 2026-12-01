@@ -4,6 +4,7 @@
 	backupGlobals="false"
 	colors="true"
 	cacheResult="false"
+	defaultTestSuite="secure-file"
 	beStrictAboutTestsThatDoNotTestAnything="true"
 	convertErrorsToExceptions="true"
 	convertNoticesToExceptions="true"
@@ -12,6 +13,11 @@
 	<testsuites>
 		<testsuite name="secure-file">
 			<directory prefix="test-" suffix=".php">./tests/</directory>
+			<exclude>./tests/http/</exclude>
+		</testsuite>
+		<!-- Requests against a running site, only when named (readme, "Tests"). -->
+		<testsuite name="http">
+			<directory prefix="test-" suffix=".php">./tests/http/</directory>
 		</testsuite>
 	</testsuites>
 </phpunit>

@@ -57,6 +57,8 @@ class Test_Cookie extends PHPUnit\Framework\TestCase {
 			'expiry extended'      => array( ( $expire + 3600 ) . '.' . $mac ),
 			'signature changed'    => array( $expire . '.' . strrev( $mac ) ),
 			'other user'           => array( $valid, 'bob' ),
+			'other session'        => array( self::value( 'alice|token1' ), 'alice|token2' ),
+			'username only'        => array( self::value( 'alice|token1' ), 'alice' ),
 			'anonymous user'       => array( $valid, SFile_Cookie::get_anon_user() ),
 			'other folder'         => array( $valid, 'alice', 'pv_sites_124' ),
 			'other salt'           => array( self::value( 'alice', self::KEY, self::NOW + 60, 'other' ) ),
@@ -142,26 +144,26 @@ class Test_Cookie extends PHPUnit\Framework\TestCase {
 	}
 
 	/**
-	 * @dataProvider username_cases
+	 * @dataProvider owner_cases
 	 *
 	 * @param array        $cookies  The request's cookies.
-	 * @param string|false $expected The username.
+	 * @param string|false $expected The owner.
 	 */
-	public function test_extract_username( $cookies, $expected ) {
-		$this->assertSame( $expected, SFile_Cookie::extract_username( $cookies ) );
+	public function test_extract_owner( $cookies, $expected ) {
+		$this->assertSame( $expected, SFile_Cookie::extract_owner( $cookies ) );
 	}
 
 	/**
 	 * @return array
 	 */
-	public function username_cases() {
+	public function owner_cases() {
 		return array(
 			'logged in'    => array(
 				array(
 					'pv_sites_1'              => 'x',
 					'wordpress_logged_in_abc' => 'alice|1700000000|token|hmac',
 				),
-				'alice',
+				'alice|token',
 			),
 			'no login'     => array( array( 'wordpress_abc' => 'alice|1|t|h' ), false ),
 			'wrong format' => array( array( 'wordpress_logged_in_abc' => 'alice|1700000000' ), false ),

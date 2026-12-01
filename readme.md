@@ -25,16 +25,27 @@ You first need to direct file requests to php either via nginx of apache (depend
 
 ``` nginx
 if (-e $request_filename) {
-  # dont't allow access to the uploads folder. we stream all files.
-  rewrite ^(/[_\-0-9a-z]+)?/uploads/(.+)$ /wp-config.php?sfile=$2 last;
+  # (?s): without it a name with a line break skips the rewrite and is served unchecked.
+  rewrite (?s)^(/[_\-0-9a-z]+)?/uploads/(.+)$ /wp-config.php?sfile=$2&sfile_x_accel=1 last;
 }
+
+location @sfile {
+  set $sfile_vary Cookie;
+  try_files $upstream_http_x_sfile_path =404;
+}
+set $sfile_vary "";
+add_header Vary $sfile_vary;
 ```
+
+`sfile_x_accel=1` and `@sfile` let nginx send the files PHP lets through (see "nginx sends the file"). Without both, PHP sends them itself.
 
 **Apache** in .htaccess:
 
 ``` apacheconf
-RewriteRule ^([_0-9a-zA-Z-]+/)?uploads/(.+) wp-config.php?sfile=$2 [L]
+RewriteRule (?s)^([_0-9a-zA-Z-]+/)?uploads/(.+) wp-config.php?sfile=$2 [B,L]
 ```
+
+`(?s)` lets `.` match a line break (a name with one would otherwise skip the rule and be served unchecked), `B` escapes the name, so `&` or `#` in it stay part of `sfile`.
 
 The above redirect files to wp-config.php, where the plugin is referenced. It needs to be the wp-config.php, otherwise WordPress loads and we loose lots of performance.
 
@@ -115,7 +126,7 @@ $args['valid_minutes'] = 0; // never cache this in a folder cookie.
 
 ## The cookie
 
-One cookie per granted folder: `pv_` and the folder's segments joined by `_` (`pv_sites_123` unlocks `uploads/sites/123/`), path `/`, `HttpOnly`, `SameSite=Strict`. Its value is `<expiry>.<signature>`, about 35 bytes: HMAC-SHA256 over username, cookie name and expiry, keyed by `FILE_SALT` and cut to 128 bits. Nothing in it is secret, so it is signed, not encrypted. The username is the one in the `wordpress_logged_in_*` cookie (`anon` without one), so a cookie stops working once another user logs in; logout deletes all `pv_` cookies. Changing `FILE_SALT` invalidates every cookie, each costs one WordPress boot to replace.
+One cookie per granted folder: `pv_` and the folder's segments joined by `_` (`pv_sites_123` unlocks `uploads/sites/123/`), path `/`, `HttpOnly`, `SameSite=Strict`. Its value is `<expiry>.<signature>`, about 35 bytes: HMAC-SHA256 over owner, cookie name and expiry, keyed by `FILE_SALT` and cut to 128 bits. Nothing in it is secret, so it is signed, not encrypted. The owner is the username and session token of the `wordpress_logged_in_*` cookie (`anon` without one), read without checking that cookie, which needs the database. So a folder cookie works only next to the login cookie it was minted with: it stops working once someone logs in again, and a stolen one is useless next to a hand-made login cookie that only names its user. A session ended elsewhere still opens the folder until the cookie expires, as the fast path cannot ask the database; logout deletes all `pv_` cookies. Changing `FILE_SALT` invalidates every cookie, each costs one WordPress boot to replace.
 
 Only a folder whose segments are letters, digits and `-` gets a cookie. `_` joins the segments, and PHP reads `.`, space and `[` in a cookie name as `_` (or an array), so `exports/1_2` and `exports/1.2` would share a name with `exports/1/2`. A filter granting such a folder still grants the request, just without a cookie; lookups skip such folders and try their parents.
 
@@ -142,7 +153,15 @@ It is served as-is, without a message. If it is unreadable, the generated image 
 
 - The type comes from the extension ([thephpleague/mime-type-detection](https://github.com/thephpleague/mime-type-detection)), an unknown one is sent as `application/octet-stream`.
 - HTML, XHTML, SVG and XML get `Content-Security-Policy: sandbox`. Opened directly, an uploaded file would otherwise run its scripts as the site; sandboxed it has an origin of its own and no scripts. In an `<img>` or as a download nothing changes.
-- One byte range per request is served (`bytes=a-b`, `a-`, `-n`, with `If-Range`). Several ranges or an invalid one get the whole file, a range outside the file a 416.
+- One byte range per request is served (`bytes=a-b`, `a-`, `-n`, with `If-Range`). Several ranges or an invalid one get the whole file, a range outside the file a 416. Where nginx sends the file, it answers several ranges with a multipart 206 and an invalid one with 416.
+
+## nginx sends the file
+
+With the nginx setup above, PHP only decides: it answers a file it lets through with `X-Accel-Redirect: @sfile` and the file's path below the document root in `X-Sfile-Path`, and nginx sends the file from `@sfile` (ranges, conditional requests, no PHP worker held for the transfer). PHP needs no configuration for this: the rewrite's `sfile_x_accel=1` says the server has `@sfile`. Without it (Apache, nginx without that location) or with uploads outside the document root, PHP sends the file itself. A client adding `sfile_x_accel` to its own URL only changes who sends its own file, as the location name is fixed.
+
+- `@sfile` is a named location: an internal redirect to a URI would run the server's (multisite) rewrites again.
+- Of PHP's headers nginx keeps only `Content-Type`, `Cache-Control` and `Set-Cookie`. `Vary: Cookie` comes from the server-level `add_header Vary $sfile_vary`, as an `add_header` inside the location would drop the server's others (nosniff, HSTS).
+- PHP keeps what nginx would send wrong (`ServeFile::can_x_accel()`): types that need `Content-Security-Policy: sandbox`, refusal placeholders, and paths a header cannot carry (control characters, a trailing space).
 
 ## Caching
 
@@ -151,7 +170,7 @@ A served file is cached by the browser only (`private`, `Vary: Cookie`: access d
 - **Versioned** (`file.pdf?v=<anything>`): a year, `immutable`. Whoever renders the URL must change `v` when the file changes, e.g. to its modification time.
 - **Bare** (`file.pdf`): an hour (`ServeFile::MAX_AGE`). URLs written into post content have no version, so a file replaced under the same name shows stale for at most that long.
 
-Every request, a 304 included, is a PHP request (the cookie check, and WordPress whenever the cookie has expired), so revalidating on every view (`no-cache`) would cost one PHP request per file per page view. `v` is read from `REQUEST_URI`, as the rewrite to `?sfile=` drops the original query from `$_GET`.
+Every request, a 304 included, is a PHP request (the cookie check, and WordPress whenever the cookie has expired), so revalidating on every view (`no-cache`) would cost one PHP request per file per page view. Where nginx sends the file, it makes `ETag` and `Last-Modified` the same way and answers the 304 itself, after PHP's access check. `v` is read from `REQUEST_URI`, as the rewrite to `?sfile=` drops the original query from `$_GET`.
 
 ## Tests
 
@@ -162,6 +181,14 @@ phpunit   # from the plugin directory; phpunit.xml.dist loads tests/bootstrap.ph
 ```
 
 The functions under test are static and take the request values as arguments; the instance methods read `$_SERVER`/`$_COOKIE` and call them. A new check before WordPress goes into such a function, with its test.
+
+`tests/http/` sends real requests to a running site, through the server rewrite and the filter: the cookie round trip, refusals, ranges, conditional requests, types and paths as a browser sees them. It runs only when named, on a development site, where `wp` reaches it:
+
+```sh
+phpunit --testsuite http   # SFILE_TEST_WP: the wp-cli command (default `wp`); SFILE_TEST_URL: the site's origin, if the test reaches it under another name
+```
+
+`Test_Http_Php` runs the same tests with `sfile_x_accel=0`, so PHP's own sending stays covered on a server where nginx sends the files; tests whose answer differs between the two branch on `sent_by_nginx()`. It brings its own fixtures (`tests/http/fixtures.php`, through wp-cli): files under `uploads/sfile-http-test/`, a user, and a mu-plugin granting those folders (`fixture-filter.php`, copied in for the run). Teardown removes all three; a run that died halfway is cleaned up by the next one, or by `wp eval-file tests/http/fixtures.php teardown`.
 
 ## Ideas
 
