@@ -9,7 +9,10 @@
 require_once dirname( __DIR__ ) . '/vendor/autoload.php';
 
 /**
- * Serves files to authenticated users.
+ * Sends a file the request may read: whole, as one byte range, or as 304.
+ *
+ * Runs with and without WordPress loaded. Loaded, WordPress has added slashes to
+ * $_SERVER (wp_magic_quotes), so request headers are read through header_value().
  */
 class ServeFile {
 
@@ -22,186 +25,179 @@ class ServeFile {
 	/** @var int Seconds an unversioned URL may be cached: how long a replaced file can show stale. */
 	const MAX_AGE = 3600;
 
-	/**
-	 * Absolute path to the file.
-	 *
-	 * @var string
-	 */
+	/** @var string[] Types a browser renders as a document that can run scripts when opened directly. */
+	const ACTIVE_TYPES = array( 'text/html', 'application/xhtml+xml', 'image/svg+xml', 'text/xml', 'application/xml' );
+
+	/** @var string Absolute path to the file. */
 	private $abs_path;
 
-	/**
-	 * File size in bytes.
-	 *
-	 * @var int
-	 */
+	/** @var int File size in bytes. */
 	private $filesize;
 
-	/**
-	 * MIME type detector instance.
-	 *
-	 * @var League\MimeTypeDetection\FinfoMimeTypeDetector
-	 */
-	private $mime_detector;
+	/** @var int Modification time of the file. */
+	private $mtime;
 
-	/**
-	 * Whether the client may cache this response.
-	 *
-	 * @var bool
-	 */
+	/** @var bool Whether the client may cache this response. */
 	private $cacheable;
 
 	/**
-	 * Serve or stream the file.
+	 * Set up the file to send.
 	 *
-	 * @param string $abs_path Absolute path to the file.
+	 * @param string $abs_path  Absolute path to the file.
 	 * @param bool   $cacheable False for placeholders served under another file's URL.
 	 */
 	public function __construct( $abs_path, $cacheable = true ) {
 		$this->abs_path  = $abs_path;
 		$this->cacheable = $cacheable;
-		$this->filesize  = filesize( $this->abs_path );
-
-		$map                 = new League\MimeTypeDetection\GeneratedExtensionToMimeTypeMap();
-		$this->mime_detector = new League\MimeTypeDetection\FinfoMimeTypeDetector( '', $map );
+		$this->filesize  = (int) filesize( $abs_path );
+		$this->mtime     = (int) filemtime( $abs_path );
 	}
 
 	/**
-	 * Serve or stream the file.
+	 * Send the file, one byte range of it, or a 304 when the client's copy is current.
+	 *
+	 * A placeholder (not cacheable) is always sent whole: it is not the file the client
+	 * asked for, and a 206 or 304 would overwrite the refusal's status code.
 	 *
 	 * @return void
 	 */
 	public function serve() {
-		// A placeholder is never a range of the file the client asked for, so answer it whole:
-		// a 206 would also overwrite the refusal's status code.
-		if ( isset( $_SERVER['HTTP_RANGE'] ) && $this->cacheable ) {
-			$this->stream_file();
-		} else {
-			$this->output_headers( $this->filesize );
-			readfile( $this->abs_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_readfile
-			flush();
-		}
-	}
-
-	/**
-	 * Streams a file.
-	 * Thanks imanghafoori1/laravel-video
-	 *
-	 * @return void
-	 */
-	private function stream_file() {
-
-		ob_get_clean();
-
-		$buffer = 1024 * 1024; // 1 MB.
-
-		$start = 0;
-		$size  = $this->filesize;
-		$end   = $size - 1;
-		header( 'Accept-Ranges: 0-' . $end );
-
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- HTTP_RANGE is validated below.
-		list( , $range ) = explode( '=', $_SERVER['HTTP_RANGE'], 2 );
-
-		if ( strpos( $range, ',' ) !== false ) {
-			header( 'HTTP/1.1 416 Requested Range Not Satisfiable' );
-			header( "Content-Range: bytes $start-$end/$size" );
-			exit;
+		// A buffer opened by php.ini or a plugin would hold the whole file in memory.
+		while ( ob_get_level() ) {
+			ob_end_clean();
 		}
 
-		if ( '-' === $range ) {
-			$start = $size - substr( $range, 1 );
-		} else {
-			$range = explode( '-', $range );
-			$start = $range[0];
-
-			$end = ( isset( $range[1] ) && is_numeric( $range[1] ) ) ? $range[1] : $end;
-		}
-
-		if ( $start > $end || $start > $size - 1 || $end >= $size ) {
-			header( 'HTTP/1.1 416 Requested Range Not Satisfiable' );
-			header( "Content-Range: bytes $start-$end/$size" );
-			exit;
-		}
-
-		$length      = $end - $start + 1;
-		$file_stream = fopen( $this->abs_path, 'r' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
-		fseek( $file_stream, $start );
-		header( 'HTTP/1.1 206 Partial Content' );
-		header( "Content-Range: bytes $start-$end/" . $size );
-		$this->output_headers( $length );
-
-		$i = $start;
-		set_time_limit( 0 );
-		while ( ! feof( $file_stream ) && $i <= $end ) {
-
-			$bytes_to_read = $buffer;
-			if ( ( $i + $bytes_to_read ) > $end ) {
-				$bytes_to_read = $end - $i + 1;
-			}
-			$data = fread( $file_stream, $bytes_to_read ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
-			echo $data; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- binary file data.
-			flush();
-			$i += $bytes_to_read;
-		}
-		fclose( $file_stream ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-		exit;
-	}
-
-	/**
-	 * Set the header for a file.
-	 * This is partially WordPress (ms-files.php)
-	 *
-	 * @param int $content_length The content length in bytes.
-	 * @return void
-	 */
-	private function output_headers( $content_length ) {
-
-		$mimetype = $this->mime_detector->detectMimeTypeFromPath( $this->abs_path );
-
-		header( 'Content-Type: ' . $mimetype ); // always send this.
-		if ( $content_length ) {
-			header( 'Content-Length: ' . $content_length );
+		$type = $this->mime_type();
+		header( 'Content-Type: ' . $type );
+		if ( in_array( $type, self::ACTIVE_TYPES, true ) ) {
+			// Opened directly, an uploaded page or SVG would run its scripts as the site. Sandboxed, it
+			// gets an origin of its own and no scripts; in an <img> or as a download nothing changes.
+			header( 'Content-Security-Policy: sandbox' );
 		}
 
 		if ( ! $this->cacheable ) {
 			header( 'Cache-Control: no-store, max-age=0' );
+			$this->send( 0, $this->filesize );
 			return;
 		}
 
-		$last_modified = gmdate( 'D, d M Y H:i:s', @filemtime( $this->abs_path ) );
-		$etag          = '"' . md5( $last_modified ) . '"';
-		$versioned     = $this->is_versioned();
-		$max_age       = $versioned ? self::MAX_AGE_VERSIONED : self::MAX_AGE;
+		$etag = sprintf( '"%x-%x"', $this->mtime, $this->filesize ); // The format nginx uses for static files.
+		$this->send_cache_headers( $etag );
+		header( 'Accept-Ranges: bytes' );
+
+		if ( $this->is_not_modified( $etag ) ) {
+			header( StatusCodes::httpHeaderFor( 304 ) );
+			return;
+		}
+
+		$range = $this->range( $etag );
+		if ( null === $range ) {
+			$this->send( 0, $this->filesize );
+		} elseif ( false === $range ) {
+			header( StatusCodes::httpHeaderFor( 416 ) );
+			header( 'Content-Range: bytes */' . $this->filesize );
+		} else {
+			list( $start, $end ) = $range;
+			header( StatusCodes::httpHeaderFor( 206 ) );
+			header( "Content-Range: bytes $start-$end/$this->filesize" );
+			$this->send( $start, $end - $start + 1 );
+		}
+	}
+
+	/**
+	 * Send `$length` bytes of the file, from `$start` on.
+	 *
+	 * @param int $start  First byte.
+	 * @param int $length Number of bytes.
+	 * @return void
+	 */
+	private function send( $start, $length ) {
+		header( 'Content-Length: ' . $length );
+		// phpcs:disable WordPress.WP.AlternativeFunctions -- WordPress may not be loaded.
+		$file   = fopen( $this->abs_path, 'rb' );
+		$output = fopen( 'php://output', 'wb' );
+		stream_copy_to_stream( $file, $output, $length, $start );
+		fclose( $file );
+		fclose( $output );
+		// phpcs:enable
+	}
+
+	/**
+	 * Send the headers that let the browser keep and revalidate the file.
+	 *
+	 * @param string $etag The file's ETag.
+	 * @return void
+	 */
+	private function send_cache_headers( $etag ) {
+		$versioned = $this->is_versioned();
+		$max_age   = $versioned ? self::MAX_AGE_VERSIONED : self::MAX_AGE;
 		header( 'Cache-Control: private, max-age=' . $max_age . ( $versioned ? ', immutable' : '' ) );
 		// Authorization depends on the cookies, so no shared cache may reuse this response.
 		header( 'Vary: Cookie' );
-		header( "Last-Modified: $last_modified GMT" );
+		header( 'Last-Modified: ' . gmdate( 'D, d M Y H:i:s', $this->mtime ) . ' GMT' );
 		header( 'ETag: ' . $etag );
-		header( 'Expires: ' . gmdate( 'D, d M Y H:i:s', time() + $max_age ) . ' GMT' );
+	}
 
-		// Support for Conditional GET - use stripslashes to avoid formatting.php dependency.
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- HTTP headers used only for cache comparison.
-		$client_etag = isset( $_SERVER['HTTP_IF_NONE_MATCH'] ) ? stripslashes( $_SERVER['HTTP_IF_NONE_MATCH'] ) : false;
+	/**
+	 * Whether the client's copy is current. If-None-Match wins over If-Modified-Since (RFC 9110, 13.2.2).
+	 *
+	 * @param string $etag The file's ETag.
+	 * @return bool
+	 */
+	private function is_not_modified( $etag ) {
+		$if_none_match = self::header_value( 'HTTP_IF_NONE_MATCH' );
+		if ( '' !== $if_none_match ) {
+			// A list of tags, compared weakly (a proxy that compresses marks them W/).
+			$tags = array_map( 'trim', explode( ',', str_replace( 'W/', '', $if_none_match ) ) );
+			return '*' === $if_none_match || in_array( $etag, $tags, true );
+		}
+		$since = strtotime( self::header_value( 'HTTP_IF_MODIFIED_SINCE' ) );
+		return $since && $since >= $this->mtime;
+	}
 
-		if ( ! isset( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) ) {
-			$_SERVER['HTTP_IF_MODIFIED_SINCE'] = false;
+	/**
+	 * The one byte range the request asks for, as inclusive [ start, end ].
+	 *
+	 * Several ranges would need a multipart body, which nothing reading uploads needs:
+	 * like an invalid range, they are ignored and get the whole file (RFC 9110 allows this).
+	 *
+	 * @param string $etag The file's ETag, for If-Range.
+	 * @return int[]|false|null Null for the whole file, false if the range lies outside the file.
+	 */
+	private function range( $etag ) {
+		if ( ! preg_match( '/^bytes=(\d*)-(\d*)$/', self::header_value( 'HTTP_RANGE' ), $m ) || '' === $m[1] . $m[2] ) {
+			return null;
+		}
+		// The client resumes a copy it has: if that copy is outdated, it needs the whole file.
+		$if_range = self::header_value( 'HTTP_IF_RANGE' );
+		if ( '' !== $if_range && $if_range !== $etag && strtotime( $if_range ) !== $this->mtime ) {
+			return null;
 		}
 
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- HTTP header used only for cache comparison.
-		$client_last_modified = trim( $_SERVER['HTTP_IF_MODIFIED_SINCE'] );
-		// If string is empty, return 0. If not, attempt to parse into a timestamp.
-		$client_modified_timestamp = $client_last_modified ? strtotime( $client_last_modified . ' UTC' ) : 0;
-
-		// Make a timestamp for our most recent modification...
-		$modified_timestamp = strtotime( $last_modified . ' UTC' );
-
-		if ( ( $client_last_modified && $client_etag )
-		? ( ( $client_modified_timestamp >= $modified_timestamp ) && ( $client_etag === $etag ) )
-		: ( ( $client_modified_timestamp >= $modified_timestamp ) || ( $client_etag === $etag ) )
-		) {
-			header( StatusCodes::httpHeaderFor( 304 ) );
-			exit;
+		list( , $first, $last ) = $m;
+		if ( '' === $first ) { // bytes=-n: the last n bytes.
+			return ( (int) $last > 0 && $this->filesize > 0 )
+				? array( max( 0, $this->filesize - (int) $last ), $this->filesize - 1 )
+				: false;
 		}
+		if ( '' !== $last && (int) $last < (int) $first ) {
+			return null;
+		}
+		if ( (int) $first >= $this->filesize ) {
+			return false;
+		}
+		$end = '' === $last ? $this->filesize - 1 : min( (int) $last, $this->filesize - 1 );
+		return array( (int) $first, $end );
+	}
+
+	/**
+	 * The mime type, by extension: the file's bytes are never read for it.
+	 *
+	 * @return string
+	 */
+	private function mime_type() {
+		$map = new League\MimeTypeDetection\GeneratedExtensionToMimeTypeMap();
+		return $map->lookupMimeType( strtolower( pathinfo( $this->abs_path, PATHINFO_EXTENSION ) ) ) ?? 'application/octet-stream';
 	}
 
 	/**
@@ -214,9 +210,20 @@ class ServeFile {
 	 * @return bool
 	 */
 	private function is_versioned() {
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput, WordPress.WP.AlternativeFunctions.parse_url_parse_url -- only parsed for one parameter; WordPress may not be loaded.
-		$query = (string) parse_url( isset( $_SERVER['REQUEST_URI'] ) ? $_SERVER['REQUEST_URI'] : '', PHP_URL_QUERY );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- WordPress may not be loaded.
+		$query = (string) parse_url( self::header_value( 'REQUEST_URI' ), PHP_URL_QUERY );
 		parse_str( $query, $params );
 		return isset( $params[ self::VERSION_PARAM ] ) && '' !== $params[ self::VERSION_PARAM ];
+	}
+
+	/**
+	 * A value from $_SERVER, without the slashes WordPress adds once it is loaded.
+	 *
+	 * @param string $key The $_SERVER key, like HTTP_RANGE.
+	 * @return string
+	 */
+	private static function header_value( $key ) {
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- only compared against computed values or parsed.
+		return isset( $_SERVER[ $key ] ) ? trim( stripslashes( (string) $_SERVER[ $key ] ) ) : '';
 	}
 }

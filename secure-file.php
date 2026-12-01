@@ -18,9 +18,8 @@
  */
 
 // Include file with filters and actions.
-require_once 'includes/sfile-filters-actions.php';
+require_once __DIR__ . '/includes/sfile-filters-actions.php';
 
 add_filter( 'upload_dir', 'sfile_change_main_site_upload_dir', 10, 1 );
 add_action( 'wp_logout', 'sfile_delete_all_cookies' );
-add_filter( 'sanitize_file_name', 'sfile_strip_consecutive_dots_in_filename' );
 register_activation_hook( __FILE__, 'sfile_activate_plugin' );

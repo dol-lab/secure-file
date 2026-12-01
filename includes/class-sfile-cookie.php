@@ -12,7 +12,7 @@ if ( ! defined( 'FILE_SALT' ) ) {
 }
 
 // Logger Class.
-require_once 'class-sfile-logger.php';
+require_once __DIR__ . '/class-sfile-logger.php';
 
 /**
  * This Class is created to work without WordPress (it can init wp though).
@@ -53,10 +53,9 @@ class SFile_Cookie {
 	/**
 	 * Setup the SFile_Cookie Class.
 	 *
-	 * @param string $abs_path Absolute path to the requested file.
-	 * @param array  $upload_subdir_arr Path segments from uploads dir.
+	 * @param array $upload_subdir_arr Path segments from uploads dir.
 	 */
-	public function __construct( $abs_path, array $upload_subdir_arr ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundBeforeLastUsed
+	public function __construct( array $upload_subdir_arr = array() ) {
 		$this->upload_subdir_arr = $upload_subdir_arr;
 		$this->logger            = new SFile_Logger( $this );
 	}
@@ -109,8 +108,8 @@ class SFile_Cookie {
 		}
 
 		$key_name = $this->make_cookie_key( $dir );
-		$value    = $this->make_cookie_value( $username, $key_name, $valid_minutes );
 		$expire   = time() + $valid_minutes * 60;
+		$value    = $expire . '.' . $this->mac( $username, $key_name, $expire );
 
 		$domain   = '';
 		$secure   = self::is_secure_request();
@@ -133,109 +132,59 @@ class SFile_Cookie {
 	}
 
 	/**
-	 * Validates an existing cookie
+	 * Validates an existing cookie: `<expiry>.<mac>`, see mac().
 	 *
 	 * @param string $key_name The key of the cookie.
-	 * @param string $pretended_username The username the cookie contains.
+	 * @param string $pretended_username The username of the login cookie, or the anonymous one.
 	 * @return boolean
 	 */
 	private function is_cookie_valid( $key_name, $pretended_username ) {
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- cookie value is decrypted and validated below.
-		$value          = isset( $_COOKIE[ $key_name ] ) ? rawurldecode( $_COOKIE[ $key_name ] ) : '';
-		$cookie_content = $this->no_db_crypt( $value, $key_name, false );
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- checked for its format and signature below.
+		$parts = explode( '.', isset( $_COOKIE[ $key_name ] ) ? (string) $_COOKIE[ $key_name ] : '', 2 );
 
-		if ( ! $cookie_content ) {
-			$this->logger->log( "Something is wrong with your cookie [$key_name]. Couldn't decrypt." );
+		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[0] ) ) {
+			$this->logger->log( "Your cookie [$key_name] is not in the expected format." );
 			return false;
 		}
+		list( $expire, $mac ) = $parts;
 
-		$data = explode( '|', $cookie_content );
-
-		if ( count( $data ) !== 4 ) {
-			$this->logger->log( "Something is wrong with your cookie [$key_name]. Couldn't decrypt." );
-			return false;
-		}
-		$cdata = array(
-			'hash'      => $data[0],
-			'username'  => $data[1],
-			'key_name'  => $data[2],
-			'timestamp' => $data[3],
-		);
-
-		// cheap comparisons first.
-		if ( $cdata['username'] !== $pretended_username ) {
-			$this->logger->log( "The username of the login-cookie does not match the username stored in the cooke [$key_name]." );
-			return false;
-		}
-
-		if ( $cdata['key_name'] !== $key_name ) {
-			$this->logger->log( "You cookie  key name does not match the one stored in the cookie [$key_name]." );
-			return false;
-		}
-
-		if ( ( (int) $cdata['timestamp'] - time() ) < 0 ) {
+		if ( (int) $expire < time() ) {
 			$this->logger->log( 'Your cookie looks old. Old cookies are no good cookies. Nobody likes them.' );
 			return false;
 		}
 
-		/**
-		 * Timestamp is validated via the hash.
-		 * so if somebody forged a cookie (by cracking the sha encryption) and manually
-		 * added a timestamp the hash would be wrong an the cookie not valid.
-		 */
-		$correct_hash = $this->no_db_hash( $cdata['username'], $cdata['key_name'], $cdata['timestamp'] );
-		if ( ! hash_equals( $correct_hash, $cdata['hash'] ) ) {
-			$this->logger->log( 'hash mismatch' );
+		// The mac covers user, folder and expiry: changing any of them, or the cookie's owner, breaks it.
+		if ( ! hash_equals( $this->mac( $pretended_username, $key_name, $expire ), $mac ) ) {
+			$this->logger->log( "The signature of your cookie [$key_name] does not match." );
 			return false;
 		}
 
-		// we validated the timestamp via the hash.
 		return true;
 	}
 
 	/**
-	 * The cookie value contains a hashed secret, the username,
-	 * and the time the cookie is valid. This info is encrypted.
-	 * The hashed secret also depends on the timestamp.
+	 * The signature of a cookie: HMAC-SHA256 over user, cookie name and expiry, keyed by FILE_SALT.
 	 *
-	 * @param string $username The username.
-	 * @param string $key_name The cookie key name.
-	 * @param int    $valid_mins Minutes the cookie is valid.
+	 * Nothing in the cookie is secret, so it is signed, not encrypted. Cut to 128 bits and
+	 * base64url-encoded (22 characters), because every request to the host carries it.
+	 *
+	 * @param string     $username The username, or the anonymous one.
+	 * @param string     $key_name The cookie name, which names the folder.
+	 * @param int|string $expire   The expiry timestamp.
 	 * @return string
 	 */
-	private function make_cookie_value( $username, $key_name, $valid_mins ) {
-		$timestamp = time() + $valid_mins * 60;
-		$hash      = $this->no_db_hash( $username, $key_name, $timestamp );
-		$c_string  = $hash . '|' . $username . '|' . $key_name . '|' . $timestamp;
-		$val       = $this->no_db_crypt( $c_string, $key_name );
-		if ( ! $val ) {
-			$this->logger->log( 'Something went wrong encrypting the cookie.' );
-			die( 'Something went wrong encrypting the cookie.' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-		}
-
-		return $val;
-	}
-
-	/**
-	 * Create a hash from username, key name and timestamp.
-	 *
-	 * @param string $username  The username.
-	 * @param string $key_name  The cookie key name.
-	 * @param int    $timestamp The expiry timestamp.
-	 * @return string
-	 */
-	private function no_db_hash( $username, $key_name, $timestamp ) {
-		$data = $username . '|' . $key_name . '|' . $timestamp;
-		return str_replace( '|', '', hash_hmac( 'sha256', $data, $this->file_salt() ) );
+	private function mac( $username, $key_name, $expire ) {
+		$raw = hash_hmac( 'sha256', $username . '|' . $key_name . '|' . $expire, $this->file_salt(), true );
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- cookie transport encoding.
+		return rtrim( strtr( base64_encode( substr( $raw, 0, 16 ) ), '+/', '-_' ), '=' );
 	}
 
 	/**
 	 * Return a non-empty FILE_SALT, or fail loudly.
 	 *
-	 * FILE_SALT is the only secret keying cookie crypto. When it is undefined or
-	 * empty (e.g. missing from .env) PHP 8.1+ turns hash_hkdf()/hash_hmac() into a
-	 * fatal ValueError, which surfaces as an opaque empty-body 500 with no log.
-	 * Validate it once, in one place, with an actionable message instead.
+	 * FILE_SALT is the only secret keying the cookie signature. hash_hmac() accepts
+	 * an empty key, so without this check a missing salt (e.g. not in .env) would let
+	 * anyone sign a cookie. Validate it in one place, with an actionable message.
 	 *
 	 * @return string The validated salt.
 	 */
@@ -251,46 +200,12 @@ class SFile_Cookie {
 	}
 
 	/**
-	 * Encrypt and Decrypt (openssl) a String
+	 * The cookie name for a folder: `pv_` and its segments, like pv_sites_123.
 	 *
-	 * @param string  $input_string The string you want to en-/decrypt.
-	 * @param string  $iv           A non-NULL Initialization Vector.
-	 * @param boolean $encrypt      Set false to decrypt.
+	 * @param array $upload_subdir_arr The path segments.
 	 * @return string
 	 */
-	private function no_db_crypt( $input_string, $iv, $encrypt = true ) {
-
-		$salt = $this->file_salt();
-
-		// Derive a secure key using HKDF based on FILE_SALT.
-		$key = hash_hkdf( 'sha256', $salt, 32, 'sfile-cookie-crypt' );
-
-		// Use the $iv (key_name) to derive a deterministic IV (must be 16 bytes for AES-256-CBC).
-		$encrypt_iv = substr( hash_hmac( 'sha256', $iv, $salt ), 0, 16 );
-
-		$encrypt_method = 'AES-256-CBC';
-
-		if ( $encrypt ) {
-			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- used for cookie transport encoding.
-			$output = base64_encode( openssl_encrypt( $input_string, $encrypt_method, $key, 0, $encrypt_iv ) );
-		} else {
-			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- used for cookie transport decoding.
-			$output = openssl_decrypt( base64_decode( $input_string ), $encrypt_method, $key, 0, $encrypt_iv );
-		}
-		return $output;
-	}
-
-	/**
-	 * Create a cookie key from the upload subdirectory array.
-	 *
-	 * @param array       $upload_subdir_arr The path segments.
-	 * @param boolean|int $limit             Limit the depth of the path.
-	 * @return string
-	 */
-	private function make_cookie_key( $upload_subdir_arr, $limit = false ) {
-		if ( $limit ) {
-			$upload_subdir_arr = array_slice( $upload_subdir_arr, 0, $limit );
-		}
+	private function make_cookie_key( $upload_subdir_arr ) {
 		return self::$prefix . implode( '_', $upload_subdir_arr );
 	}
 
@@ -305,7 +220,7 @@ class SFile_Cookie {
 		$segments      = $upload_subdir_arr;
 		$segment_count = count( $segments );
 		while ( $segment_count ) {
-			$key = self::$prefix . implode( '_', $segments );
+			$key = $this->make_cookie_key( $segments );
 			if ( isset( $_COOKIE[ $key ] ) ) {
 				return $key;
 			}

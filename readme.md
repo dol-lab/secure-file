@@ -15,8 +15,7 @@ Instead of putting uploads in `uploads/sites/1/year/...` it puts them directly i
 
 ## Prerequisites
 
-* PHP >= 7.1.2 (hash_hkdf, hash_hmac)
-* openssl_encrypt, openssl_decrypt need to be installed
+* PHP >= 8.1
 
 ## Setup
 
@@ -114,6 +113,12 @@ $args['can_access']    = my_record_allows( $args['dir'], $args['file'] );
 $args['valid_minutes'] = 0; // never cache this in a folder cookie.
 ```
 
+## The cookie
+
+One cookie per granted folder: `pv_` and the folder's segments joined by `_` (`pv_sites_123` unlocks `uploads/sites/123/`), path `/`, `HttpOnly`, `SameSite=Strict`. Its value is `<expiry>.<signature>`, about 35 bytes: HMAC-SHA256 over username, cookie name and expiry, keyed by `FILE_SALT` and cut to 128 bits. Nothing in it is secret, so it is signed, not encrypted. The username is the one in the `wordpress_logged_in_*` cookie (`anon` without one), so a cookie stops working once another user logs in; logout deletes all `pv_` cookies. Changing `FILE_SALT` invalidates every cookie, each costs one WordPress boot to replace.
+
+Access is decided on the resolved path: `..` and symlinks are resolved first, so the folders checked are the folders the file is served from, and anything outside the uploads directory is refused.
+
 ## What a refused request looks like
 
 The answer follows the request. A refusal (or a missing file) is an error page, except for
@@ -131,9 +136,15 @@ define( 'SFILE_ERROR_IMAGE', WP_CONTENT_DIR . '/no-access.png' );
 
 It is served as-is, without a message. If it is unreadable, the generated image is used.
 
+## Responses
+
+- The type comes from the extension ([thephpleague/mime-type-detection](https://github.com/thephpleague/mime-type-detection)), an unknown one is sent as `application/octet-stream`.
+- HTML, XHTML, SVG and XML get `Content-Security-Policy: sandbox`. Opened directly, an uploaded file would otherwise run its scripts as the site; sandboxed it has an origin of its own and no scripts. In an `<img>` or as a download nothing changes.
+- One byte range per request is served (`bytes=a-b`, `a-`, `-n`, with `If-Range`). Several ranges or an invalid one get the whole file, a range outside the file a 416.
+
 ## Caching
 
-A served file is cached by the browser only (`private`, `Vary: Cookie`: access depends on the cookie), with `ETag` and `Last-Modified` for a cheap 304 once it is stale. How long it stays fresh depends on the URL:
+A served file is cached by the browser only (`private`, `Vary: Cookie`: access depends on the cookie), with `ETag` (`"<mtime>-<size>"` in hex, as nginx makes it) and `Last-Modified` for a cheap 304 once it is stale. How long it stays fresh depends on the URL:
 
 - **Versioned** (`file.pdf?v=<anything>`): a year, `immutable`. Whoever renders the URL must change `v` when the file changes, e.g. to its modification time.
 - **Bare** (`file.pdf`): an hour (`ServeFile::MAX_AGE`). URLs written into post content have no version, so a file replaced under the same name shows stale for at most that long.

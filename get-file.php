@@ -21,15 +21,13 @@
 // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- see note above.
 if ( isset( $_GET['sfile'] ) ) {
 
-	require_once 'includes/class-sfile-logger.php';
-	require_once 'includes/class-sfile-status-codes.php';
-	require_once 'includes/class-sfile-cookie.php';
-	require_once 'includes/class-sfile-serve.php';
-	require_once 'includes/class-sfile-error-image.php';
-	require_once 'includes/class-sfile-manager.php';
+	require_once __DIR__ . '/includes/class-sfile-logger.php';
+	require_once __DIR__ . '/includes/class-sfile-status-codes.php';
+	require_once __DIR__ . '/includes/class-sfile-cookie.php';
+	require_once __DIR__ . '/includes/class-sfile-serve.php';
+	require_once __DIR__ . '/includes/class-sfile-error-image.php';
+	require_once __DIR__ . '/includes/class-sfile-manager.php';
 
-	// phpcs:ignore WordPress.Security.ValidatedSanitizedInput,WordPress.Security.NonceVerification.Recommended -- runs without WordPress; sanitized via filter_input; nonce N/A (see top of file).
-	$key = isset( $_GET['key'] ) ? filter_input( INPUT_GET, 'key', FILTER_SANITIZE_FULL_SPECIAL_CHARS ) : false;
 	// Path sanitization (directory traversal) is handled inside SFile_Manager via realpath().
 	// FILTER_DEFAULT is used here because FILTER_SANITIZE_URL strips non-ASCII bytes (e.g. soft hyphens
 	// in filenames like "Screenshot-123"), breaking valid UTF-8 paths before they reach realpath().
@@ -46,7 +44,6 @@ if ( isset( $_GET['sfile'] ) ) {
 		$where = $e->getFile() . ':' . $e->getLine();
 		( new SFile_Logger( 'get-file' ) )->error( $e->getMessage() . ' @ ' . $where );
 		if ( ! headers_sent() ) {
-			require_once 'includes/class-sfile-status-codes.php';
 			header( StatusCodes::httpHeaderFor( 500 ) );
 		}
 		// No exception details leaked to the client; the full message+location is in the log above.

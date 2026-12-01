@@ -35,13 +35,6 @@ class SFile_Manager {
 	private $filename;
 
 	/**
-	 * Absolute path of the SFILE_ERROR_IMAGE file, '' when the placeholder is generated.
-	 *
-	 * @var string
-	 */
-	private $error_image;
-
-	/**
 	 * The WordPress Upload directory.
 	 * Absolute Server Path.
 	 * WP_CONTENT_DIR/uploads.
@@ -53,9 +46,9 @@ class SFile_Manager {
 	/**
 	 * An instance of the FileCookie class.
 	 *
-	 * @var FileCookie
+	 * @var SFile_Cookie
 	 */
-	private $f_cookie;    // FileCookie Class.
+	private $f_cookie;
 
 	/**
 	 * An instance of the SFile_Logger Class
@@ -77,15 +70,13 @@ class SFile_Manager {
 	 * ABSPATH in wp_config.php (default): define('ABSPATH', dirname(__FILE__) . '/').
 	 * UPLOADS in wp_config (maybe), relative to ABSPATH: define( 'UPLOADS', 'wp-content/media' ).
 	 *
-	 * @param string $abs_path The absolute path to the requested file.
+	 * @param string $path The requested path, relative to the uploads directory.
 	 */
-	public function __construct( $abs_path ) {
+	public function __construct( $path ) {
 
-		require_once 'class-sfile-logger.php';
+		require_once __DIR__ . '/class-sfile-logger.php';
 
 		$this->logger = new SFile_Logger( $this );
-
-		$this->error_image = $this->find_error_image();
 
 		/**
 		 * Having UPLOADS defined does not really make sense with this. Plugin Security revolves around subfolders.
@@ -98,51 +89,43 @@ class SFile_Manager {
 			self::$upload_dir = WP_CONTENT_DIR . '/uploads';
 		}
 
-		/**
-		 * Apply strict path security sequence: Transform -> Normalize -> Sanitize -> Use.
-		 */
-		// 1. Transform: clean obvious traversal patterns and trim.
-		$relative_path    = ltrim( str_replace( '..', '', $abs_path ), '/' );
-		$constructed_path = rtrim( self::$upload_dir, '/' ) . '/' . $relative_path;
+		$relative_path = ltrim( $path, '/' );
 
 		// Known before the path is vetted, because go_away() needs it to pick its answer.
 		$this->filename = basename( $relative_path );
 
-		// 2. Normalize: resolve canonical paths.
-		$normalized_target_dir = realpath( rtrim( self::$upload_dir, '/' ) );
-		$normalized_file_path  = realpath( $constructed_path );
-
-		// 3. Sanitize: Validate boundaries using strict suffix checking.
-		// Ensure the directory check explicitly prevents partial match vulnerabilities (e.g. /uploads_malicious/).
-		if ( false === $normalized_target_dir ) {
+		/**
+		 * Everything below works on the resolved path: realpath() removes '..' and symlinks, so
+		 * the folders the cookie is checked for are the folders the file is served from.
+		 */
+		$uploads_dir = realpath( self::$upload_dir );
+		if ( false === $uploads_dir ) {
 			$this->go_away( 'The uploads directory does not exist.', 500 );
 		}
-		// realpath() also fails for a path that is simply not there, which is a 404 and not a refusal.
-		if ( false === $normalized_file_path ) {
+		// The separator keeps a sibling like /uploads_malicious/ from passing as part of /uploads/.
+		$uploads_dir .= DIRECTORY_SEPARATOR;
+
+		// realpath() throws on a NUL byte and fails for a path that is not there: both are a 404, not a refusal.
+		$abs_path = str_contains( $relative_path, "\0" ) ? false : realpath( $uploads_dir . $relative_path );
+		if ( false === $abs_path ) {
 			$this->go_away( '404 - File not found.', 404 );
 		}
-
-		$secured_target_dir = rtrim( $normalized_target_dir, DIRECTORY_SEPARATOR ) . DIRECTORY_SEPARATOR;
-		if ( strpos( $normalized_file_path, $secured_target_dir ) !== 0 ) {
+		if ( ! str_starts_with( $abs_path, $uploads_dir ) ) {
 			$this->go_away( 'Path traversal detected.', 403 );
 		}
-
-		// 4. Use: Assigned the completely vetted file.
-		$this->abs_path = $normalized_file_path;
-
-		$arr_path = explode( '/', $relative_path );
-
-		if ( ! is_file( $this->abs_path ) ) {
+		if ( ! is_file( $abs_path ) ) {
 			$this->go_away( '404 - File not found.', 404 );
 		}
-		array_pop( $arr_path );
-		$this->upload_subdir_arr = $arr_path; // the last element is the file.
+		$this->abs_path = $abs_path;
 
-		if ( ! count( $this->upload_subdir_arr ) ) {
+		$this->upload_subdir_arr = explode( DIRECTORY_SEPARATOR, substr( $abs_path, strlen( $uploads_dir ) ) );
+		array_pop( $this->upload_subdir_arr ); // The file itself.
+
+		if ( ! $this->upload_subdir_arr ) {
 			$this->go_away( 'Looks like you added a file directly to the uploads dir. don\'t like that. Make a subfolder ;)' );
 		}
 
-		$this->f_cookie = new SFile_Cookie( $this->abs_path, $this->upload_subdir_arr );
+		$this->f_cookie = new SFile_Cookie( $this->upload_subdir_arr );
 	}
 
 	/**
@@ -154,96 +137,94 @@ class SFile_Manager {
 
 		$this->logger->log( "Check if user can access $this->filename" );
 
-		if ( $this->f_cookie->has_valid_cookie() ) {
-			/**
-			 * The user has a valid cookie. No need to start WP
-			 */
-			$server = new ServeFile( $this->abs_path );
-			$server->serve();
-			die();
-
-		} else {
-
-			global $table_prefix; // needs to be before require "wp-settings.php"!
-
-			require_once ABSPATH . 'wp-settings.php';
-
-			$this->wp_initialized = true;
-
-			/** This is the core interface of the plugin:
-			 * - A users asks you to give her access to a folder (the one with the file she wants)
-			 * - the $upload_subdir_arr contains an array with all parent folders (the uploads folder is the last but excluded)
-			 * - it looks like array('sites', 123, 2018, 08) for a file in sites subfolder, blogid 123, year 2018 month 08
-			 * - if you don't filter anything, the cookie will give the user access to all files that were created August 2018 in blog 123 for 20mins.
-			 * - if you remove 08 and 2018 from the array, the key will be valid for all files uploaded to the blog 123.
-			 * - once the user has the cookie, this "key" will unlock folders without the need to load WordPress.
-			 */
-			$args        = array(
-				'dir'           => $this->upload_subdir_arr,
-				/**
-				 * How long the cookie unlocks 'dir' without loading WordPress again.
-				 * Set it to 0 when the decision is per file rather than per folder:
-				 * no cookie is written and every request is filtered again.
-				 */
-				'valid_minutes' => 120,
-				/**
-				 * The requested file name, for filters that decide per file. The cookie
-				 * only ever keys on folders (see SFile_Cookie::get_client_cookie), so a
-				 * filter reading this must also set 'valid_minutes' => 0.
-				 */
-				'file'          => $this->filename,
-				/**
-				 * If you don't define a hook, you can not access any file.
-				 * So if there is an error files are not accidentally served.
-				 */
-				'can_access'    => false,
-				'message'       => 'Sorry, you can not access this file.',
-			);
-			$http_host   = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
-			$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
-			$file_url    = 'http' . ( isset( $_SERVER['HTTPS'] ) ? 's' : '' ) . '://' . $http_host . $request_uri;
-
-			$args = apply_filters(
-				'secure_file_cookie',
-				$args, // the filtered value.
-				$file_url,
-				is_user_logged_in(),
-				wp_get_current_user()
-			);
-
-			if ( ! isset( $args['can_access'] ) ) {
-				// A broken filter is a server-side fault, not a refusal: 500, so it shows up as one.
-				$msg = "Something went wrong with the filter 'secure_file_cookie'. The key 'can_access' needs to be defined.";
-				$this->go_away( $msg, 500 );
-			}
-
-			if ( ! $args['can_access'] ) {
-				// A refusal is a 403, not the 500 wp_die() defaults to: the request was
-				// understood and answered, and monitoring should not read it as a bug.
-				$this->go_away( $args['message'], 403 );
-			}
-
-			$this->logger->log( $args['message'] );
-
-			/**
-			 * A cookie unlocks a whole folder for everything that follows, so a filter
-			 * that decided per file must be able to refuse one: 0 minutes means "ask me
-			 * again next time" rather than "a cookie that is already expired".
-			 */
-			if ( (int) $args['valid_minutes'] > 0 ) {
-				$this->f_cookie->make_cookie( $args['dir'], $args['valid_minutes'] );
-			} else {
-				$this->logger->log( 'No cookie: the filter decides this file on every request.' );
-			}
-			/**
-			 * The user does not have a valid cookie
-			 */
-			$server = new ServeFile( $this->abs_path );
-			$server->serve();
+		// A valid cookie unlocks the folder without loading WordPress.
+		if ( ! $this->f_cookie->has_valid_cookie() ) {
+			$this->ask_wordpress();
 		}
+
+		$server = new ServeFile( $this->abs_path );
+		$server->serve();
+		die();
 	}
 
+	/**
+	 * Load WordPress and let the secure_file_cookie filter decide. Returns only if access is granted.
+	 *
+	 * @return void
+	 */
+	private function ask_wordpress() {
+		global $table_prefix; // needs to be before require "wp-settings.php"!
 
+		require_once ABSPATH . 'wp-settings.php';
+
+		$this->wp_initialized = true;
+
+		/** This is the core interface of the plugin:
+		 * - A users asks you to give her access to a folder (the one with the file she wants)
+		 * - the $upload_subdir_arr contains an array with all parent folders (the uploads folder is the last but excluded)
+		 * - it looks like array('sites', 123, 2018, 08) for a file in sites subfolder, blogid 123, year 2018 month 08
+		 * - if you don't filter anything, the cookie will give the user access to all files that were created August 2018 in blog 123 for 20mins.
+		 * - if you remove 08 and 2018 from the array, the key will be valid for all files uploaded to the blog 123.
+		 * - once the user has the cookie, this "key" will unlock folders without the need to load WordPress.
+		 */
+		$args        = array(
+			'dir'           => $this->upload_subdir_arr,
+			/**
+			 * How long the cookie unlocks 'dir' without loading WordPress again.
+			 * Set it to 0 when the decision is per file rather than per folder:
+			 * no cookie is written and every request is filtered again.
+			 */
+			'valid_minutes' => 120,
+			/**
+			 * The requested file name, for filters that decide per file. The cookie
+			 * only ever keys on folders (see SFile_Cookie::get_client_cookie), so a
+			 * filter reading this must also set 'valid_minutes' => 0.
+			 */
+			'file'          => $this->filename,
+			/**
+			 * If you don't define a hook, you can not access any file.
+			 * So if there is an error files are not accidentally served.
+			 */
+			'can_access'    => false,
+			'message'       => 'Sorry, you can not access this file.',
+		);
+		$http_host   = isset( $_SERVER['HTTP_HOST'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ) ) : '';
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+		$file_url    = 'http' . ( isset( $_SERVER['HTTPS'] ) ? 's' : '' ) . '://' . $http_host . $request_uri;
+
+		$args = apply_filters(
+			'secure_file_cookie',
+			$args, // the filtered value.
+			$file_url,
+			is_user_logged_in(),
+			wp_get_current_user()
+		);
+
+		if ( ! isset( $args['can_access'] ) ) {
+			// A broken filter is a server-side fault, not a refusal: 500, so it shows up as one.
+			$msg = "Something went wrong with the filter 'secure_file_cookie'. The key 'can_access' needs to be defined.";
+			$this->go_away( $msg, 500 );
+		}
+
+		if ( ! $args['can_access'] ) {
+			// A refusal is a 403, not the 500 wp_die() defaults to: the request was
+			// understood and answered, and monitoring should not read it as a bug.
+			$this->go_away( $args['message'], 403 );
+		}
+
+		$this->logger->log( $args['message'] );
+
+		/**
+		 * A cookie unlocks a whole folder for everything that follows, so a filter
+		 * that decided per file must be able to refuse one: 0 minutes means "ask me
+		 * again next time" rather than "a cookie that is already expired".
+		 */
+		if ( (int) $args['valid_minutes'] > 0 ) {
+			$this->f_cookie->make_cookie( $args['dir'], $args['valid_minutes'] );
+		} else {
+			$this->logger->log( 'No cookie: the filter decides this file on every request.' );
+		}
+	}
 
 	/**
 	 * Refuses the request: an error page, or the placeholder image if an image was asked for.
@@ -264,7 +245,7 @@ class SFile_Manager {
 		 * message drawn into it (see SFile_Error_Image).
 		 */
 		if ( $this->is_image_request() ) {
-			$image = new SFile_Error_Image( $status, $html_msg, $this->error_image );
+			$image = new SFile_Error_Image( $status, $html_msg, $this->find_error_image() );
 			$image->serve();
 			die();
 		}
