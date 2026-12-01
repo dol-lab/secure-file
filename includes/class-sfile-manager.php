@@ -159,8 +159,47 @@ class SFile_Manager {
 		}
 
 		$server = new ServeFile( $this->abs_path );
-		$server->serve();
+		$server->serve( $this->x_accel_path() );
 		die();
+	}
+
+	/**
+	 * The file's path below the document root, for nginx to send it; '' to send it from PHP.
+	 *
+	 * Only a server whose rewrite says it has the location that sends files (`sfile_x_accel=1`,
+	 * readme, "nginx sends the file") gets one, so Apache, or nginx without it, keeps PHP.
+	 *
+	 * @return string
+	 */
+	private function x_accel_path() {
+		if ( '1' !== filter_input( INPUT_GET, 'sfile_x_accel' ) ) {
+			return '';
+		}
+		$relative_path = implode( '/', $this->upload_subdir_arr ) . '/' . basename( $this->abs_path );
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- set by the server; only resolved and compared.
+		$document_root = isset( $_SERVER['DOCUMENT_ROOT'] ) ? (string) $_SERVER['DOCUMENT_ROOT'] : '';
+		return self::path_below_root( $document_root, self::$upload_dir, $relative_path );
+	}
+
+	/**
+	 * A file's path below the document root, '' if the uploads directory is not below it.
+	 *
+	 * The uploads directory is compared as configured, not resolved: where it is a symlink out of
+	 * the document root (Trellis: to shared/uploads), nginx follows that link just as PHP does.
+	 *
+	 * @param string $document_root The document root.
+	 * @param string $upload_dir    The uploads directory.
+	 * @param string $relative_path The file's path below the uploads directory.
+	 * @return string Like /app/uploads/sites/1/a.jpg.
+	 */
+	public static function path_below_root( $document_root, $upload_dir, $relative_path ) {
+		// Resolved, as the uploads directory is built from paths PHP has resolved (__DIR__).
+		$root = '' === $document_root ? false : realpath( $document_root );
+		if ( false === $root ) {
+			return '';
+		}
+		$root = rtrim( $root, '/' );
+		return str_starts_with( $upload_dir, $root . '/' ) ? substr( $upload_dir, strlen( $root ) ) . '/' . $relative_path : '';
 	}
 
 	/**

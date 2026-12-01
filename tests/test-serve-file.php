@@ -156,4 +156,30 @@ class Test_Serve_File extends PHPUnit\Framework\TestCase {
 			'no request uri'  => array( '', false ),
 		);
 	}
+
+	/**
+	 * @dataProvider x_accel_cases
+	 *
+	 * @param string $path     The path below the document root.
+	 * @param string $type     The mime type.
+	 * @param bool   $expected Whether nginx may send it.
+	 */
+	public function test_can_x_accel( $path, $type, $expected ) {
+		$this->assertSame( $expected, ServeFile::can_x_accel( $path, $type ) );
+	}
+
+	/**
+	 * @return array
+	 */
+	public function x_accel_cases() {
+		return array(
+			'a file'             => array( '/app/uploads/sites/1/a.jpg', 'image/jpeg', true ),
+			'odd but carried'    => array( '/app/uploads/sites/1/Prüfung 100% #1?.pdf', 'application/pdf', true ),
+			'no path'            => array( '', 'image/jpeg', false ),
+			'needs its sandbox'  => array( '/app/uploads/sites/1/a.svg', 'image/svg+xml', false ),
+			'trailing space'     => array( '/app/uploads/sites/1/a.pdf ', 'application/pdf', false ),
+			'line break'         => array( "/app/uploads/sites/1/a\nb.pdf", 'application/pdf', false ),
+			'other control char' => array( "/app/uploads/sites/1/a\tb.pdf", 'application/pdf', false ),
+		);
+	}
 }

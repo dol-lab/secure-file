@@ -93,4 +93,30 @@ class Test_Resolve_Path extends PHPUnit\Framework\TestCase {
 		$this->expectExceptionCode( 500 );
 		SFile_Manager::resolve_path( self::$root . '/nope', 'sites/1/a.pdf' );
 	}
+
+	/**
+	 * @dataProvider below_root_cases
+	 *
+	 * @param string $document_root The document root, relative to the temporary directory unless empty.
+	 * @param string $upload_dir    The uploads directory, relative to it.
+	 * @param string $expected      The path nginx is handed, '' for none.
+	 */
+	public function test_path_below_root( $document_root, $upload_dir, $expected ) {
+		$root = '' === $document_root ? '' : self::$root . $document_root;
+		$this->assertSame( $expected, SFile_Manager::path_below_root( $root, self::$root . $upload_dir, 'sites/1/a.pdf' ) );
+	}
+
+	/**
+	 * @return array
+	 */
+	public function below_root_cases() {
+		return array(
+			'no document root'          => array( '', '/uploads', '' ),
+			'uploads below the root'    => array( '/', '/uploads', '/uploads/sites/1/a.pdf' ),
+			'root given unresolved'     => array( '/uploads/sites/../..', '/uploads', '/uploads/sites/1/a.pdf' ),
+			'uploads outside the root'  => array( '/outside', '/uploads', '' ),
+			'root a prefix of the name' => array( '/uploads', '/uploads_evil', '' ),
+			'missing root'              => array( '/nope', '/uploads', '' ),
+		);
+	}
 }

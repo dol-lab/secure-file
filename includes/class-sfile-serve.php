@@ -28,6 +28,9 @@ class ServeFile {
 	/** @var string[] Types a browser renders as a document that can run scripts when opened directly. */
 	const ACTIVE_TYPES = array( 'text/html', 'application/xhtml+xml', 'image/svg+xml', 'text/xml', 'application/xml' );
 
+	/** @var string The nginx location that sends a file PHP hands over (readme, "nginx sends the file"). */
+	const X_ACCEL_LOCATION = '@sfile';
+
 	/** @var string Absolute path to the file. */
 	private $abs_path;
 
@@ -59,9 +62,10 @@ class ServeFile {
 	 * A placeholder (not cacheable) is always sent whole: it is not the file the client
 	 * asked for, and a 206 or 304 would overwrite the refusal's status code.
 	 *
+	 * @param string $x_accel_path The file's path below nginx's document root, for nginx to send it; '' to send it from PHP.
 	 * @return void
 	 */
-	public function serve() {
+	public function serve( $x_accel_path = '' ) {
 		// A buffer opened by php.ini or a plugin would hold the whole file in memory.
 		while ( ob_get_level() ) {
 			ob_end_clean();
@@ -83,6 +87,14 @@ class ServeFile {
 
 		$etag = self::etag( $this->mtime, $this->filesize );
 		$this->send_cache_headers( $etag );
+
+		if ( self::can_x_accel( $x_accel_path, $type ) ) {
+			// nginx answers ranges and conditional requests itself, with an ETag of the same format.
+			header( 'X-Sfile-Path: ' . $x_accel_path );
+			header( 'X-Accel-Redirect: ' . self::X_ACCEL_LOCATION );
+			return;
+		}
+
 		header( 'Accept-Ranges: bytes' );
 
 		if ( self::is_not_modified( $etag, $this->mtime, self::header_value( 'HTTP_IF_NONE_MATCH' ), self::header_value( 'HTTP_IF_MODIFIED_SINCE' ) ) ) {
@@ -102,6 +114,22 @@ class ServeFile {
 			header( "Content-Range: bytes $start-$end/$this->filesize" );
 			$this->send( $start, $end - $start + 1 );
 		}
+	}
+
+	/**
+	 * Whether nginx may send the file. Of the response that hands it over, nginx keeps
+	 * Content-Type, Cache-Control and Set-Cookie: a type that needs its
+	 * Content-Security-Policy stays with PHP, as does a path a header cannot carry
+	 * (control characters, or a space at the end, which header parsing trims).
+	 *
+	 * @param string $path The file's path below nginx's document root, '' if nginx cannot send it.
+	 * @param string $type The file's mime type.
+	 * @return bool
+	 */
+	public static function can_x_accel( $path, $type ) {
+		return '' !== $path
+			&& ! in_array( $type, self::ACTIVE_TYPES, true )
+			&& ! preg_match( '/ $|[\x00-\x1f\x7f]/', $path );
 	}
 
 	/**
