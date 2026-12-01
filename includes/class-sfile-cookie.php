@@ -67,25 +67,28 @@ class SFile_Cookie {
 	 */
 	public function has_valid_cookie() {
 
-		$cookie_username = $this->extract_username();
+		$cookie_username = self::extract_username( $_COOKIE );
 
 		if ( ! $cookie_username ) {
 			$cookie_username = $this->get_anon_user();
 		}
 
-		$cookie_key = $this->get_client_cookie( $this->upload_subdir_arr );
+		$cookie_key = self::find_cookie_key( $this->upload_subdir_arr, $_COOKIE );
 
 		$readable_dir = implode( '/', $this->upload_subdir_arr );
 		if ( $cookie_key ) {
-			if ( $this->is_cookie_valid( $cookie_key, $cookie_username ) ) {
-				$this->logger->log( "Vaid cookie [$cookie_key] found for user $cookie_username and dir: $readable_dir" );
+			// A name like `pv_x[a]` makes PHP read an array.
+			// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- checked for its format and signature.
+			$value = is_string( $_COOKIE[ $cookie_key ] ) ? $_COOKIE[ $cookie_key ] : '';
+			if ( self::is_valid( $value, $cookie_username, $cookie_key, $this->file_salt(), time() ) ) {
+				$this->logger->log( "Valid cookie [$cookie_key] found for user $cookie_username and dir: $readable_dir" );
 				return true;
 			} else {
 				$this->remove_client_cookie( $cookie_key );
-				$this->logger->log( "Your cookie [$cookie_key] was not valid. We destroyed it." );
+				$this->logger->log( "Your cookie [$cookie_key] was expired, malformed or signed for someone else. We destroyed it." );
 			}
 		}
-		$this->logger->log( "No vaid cookie found for user '$cookie_username' and dir '$readable_dir'" );
+		$this->logger->log( "No valid cookie found for user '$cookie_username' and dir '$readable_dir'" );
 		return false;
 	}
 
@@ -107,9 +110,13 @@ class SFile_Cookie {
 			$username = $this->get_anon_user();
 		}
 
-		$key_name = $this->make_cookie_key( $dir );
-		$expire   = time() + $valid_minutes * 60;
-		$value    = $expire . '.' . $this->mac( $username, $key_name, $expire );
+		$key_name = self::cookie_key( $dir );
+		if ( ! $key_name ) {
+			$this->logger->log( 'No cookie: the folder name cannot be written unambiguously into one: ' . implode( '/', $dir ) );
+			return;
+		}
+		$expire = time() + $valid_minutes * 60;
+		$value  = $expire . '.' . self::mac( $username, $key_name, $expire, $this->file_salt() );
 
 		$domain   = '';
 		$secure   = self::is_secure_request();
@@ -132,38 +139,26 @@ class SFile_Cookie {
 	}
 
 	/**
-	 * Validates an existing cookie: `<expiry>.<mac>`, see mac().
+	 * Whether a cookie value is valid: `<expiry>.<mac>`, not expired, signed for this user and cookie name.
 	 *
-	 * @param string $key_name The key of the cookie.
-	 * @param string $pretended_username The username of the login cookie, or the anonymous one.
-	 * @return boolean
+	 * @param string $value    The cookie value.
+	 * @param string $username The username of the login cookie, or the anonymous one.
+	 * @param string $key_name The cookie name.
+	 * @param string $salt     The signing key.
+	 * @param int    $now      The current timestamp.
+	 * @return bool
 	 */
-	private function is_cookie_valid( $key_name, $pretended_username ) {
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- checked for its format and signature below.
-		$parts = explode( '.', isset( $_COOKIE[ $key_name ] ) ? (string) $_COOKIE[ $key_name ] : '', 2 );
-
-		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[0] ) ) {
-			$this->logger->log( "Your cookie [$key_name] is not in the expected format." );
+	public static function is_valid( $value, $username, $key_name, $salt, $now ) {
+		$parts = explode( '.', $value, 2 );
+		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[0] ) || (int) $parts[0] < $now ) {
 			return false;
 		}
-		list( $expire, $mac ) = $parts;
-
-		if ( (int) $expire < time() ) {
-			$this->logger->log( 'Your cookie looks old. Old cookies are no good cookies. Nobody likes them.' );
-			return false;
-		}
-
 		// The mac covers user, folder and expiry: changing any of them, or the cookie's owner, breaks it.
-		if ( ! hash_equals( $this->mac( $pretended_username, $key_name, $expire ), $mac ) ) {
-			$this->logger->log( "The signature of your cookie [$key_name] does not match." );
-			return false;
-		}
-
-		return true;
+		return hash_equals( self::mac( $username, $key_name, $parts[0], $salt ), $parts[1] );
 	}
 
 	/**
-	 * The signature of a cookie: HMAC-SHA256 over user, cookie name and expiry, keyed by FILE_SALT.
+	 * The signature of a cookie: HMAC-SHA256 over user, cookie name and expiry.
 	 *
 	 * Nothing in the cookie is secret, so it is signed, not encrypted. Cut to 128 bits and
 	 * base64url-encoded (22 characters), because every request to the host carries it.
@@ -171,10 +166,11 @@ class SFile_Cookie {
 	 * @param string     $username The username, or the anonymous one.
 	 * @param string     $key_name The cookie name, which names the folder.
 	 * @param int|string $expire   The expiry timestamp.
+	 * @param string     $salt     The signing key (FILE_SALT).
 	 * @return string
 	 */
-	private function mac( $username, $key_name, $expire ) {
-		$raw = hash_hmac( 'sha256', $username . '|' . $key_name . '|' . $expire, $this->file_salt(), true );
+	public static function mac( $username, $key_name, $expire, $salt ) {
+		$raw = hash_hmac( 'sha256', $username . '|' . $key_name . '|' . $expire, $salt, true );
 		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- cookie transport encoding.
 		return rtrim( strtr( base64_encode( substr( $raw, 0, 16 ) ), '+/', '-_' ), '=' );
 	}
@@ -202,30 +198,35 @@ class SFile_Cookie {
 	/**
 	 * The cookie name for a folder: `pv_` and its segments, like pv_sites_123.
 	 *
+	 * Only folders whose segments are letters, digits and `-` get one. `_` joins the
+	 * segments, and PHP reads `.`, space and `[` in a cookie name as `_` or an array:
+	 * allowing them would let a cookie for `a/b` unlock `a_b` or `a.b`.
+	 *
 	 * @param array $upload_subdir_arr The path segments.
-	 * @return string
+	 * @return string|false The name, or false if the folder cannot have a cookie.
 	 */
-	private function make_cookie_key( $upload_subdir_arr ) {
-		return self::$prefix . implode( '_', $upload_subdir_arr );
+	public static function cookie_key( array $upload_subdir_arr ) {
+		foreach ( $upload_subdir_arr as $segment ) {
+			if ( ! preg_match( '/^[A-Za-z0-9-]+$/', (string) $segment ) ) {
+				return false;
+			}
+		}
+		return $upload_subdir_arr ? self::$prefix . implode( '_', $upload_subdir_arr ) : false;
 	}
 
 	/**
-	 * Get the most specific cookie key which matches the directory the user is trying to access.
-	 * Searches from most specific to least specific, returning on first match.
+	 * The most specific cookie name the client sent for the folder or one of its parents.
 	 *
-	 * @param array $upload_subdir_arr the directory array [blogid, year, month, ...].
-	 * @return string|false the key, which is saved in the client cookie or false.
+	 * @param array $upload_subdir_arr The folder's segments, like array( 'sites', '123', '2018' ).
+	 * @param array $cookies           The request's cookies.
+	 * @return string|false The cookie name, or false.
 	 */
-	private function get_client_cookie( $upload_subdir_arr ) {
-		$segments      = $upload_subdir_arr;
-		$segment_count = count( $segments );
-		while ( $segment_count ) {
-			$key = $this->make_cookie_key( $segments );
-			if ( isset( $_COOKIE[ $key ] ) ) {
+	public static function find_cookie_key( array $upload_subdir_arr, array $cookies ) {
+		for ( $segments = $upload_subdir_arr; $segments; array_pop( $segments ) ) {
+			$key = self::cookie_key( $segments );
+			if ( $key && isset( $cookies[ $key ] ) ) {
 				return $key;
 			}
-			array_pop( $segments );
-			--$segment_count;
 		}
 		return false;
 	}
@@ -305,13 +306,14 @@ class SFile_Cookie {
 	}
 
 	/**
-	 * Extract the username of the wp_logged in cookie
+	 * The username in the wordpress_logged_in_* cookie, unverified: checking it needs the database.
 	 *
-	 * @return string|false username or false
+	 * @param array $cookies The request's cookies.
+	 * @return string|false The username, or false.
 	 */
-	public static function extract_username() {
-		foreach ( $_COOKIE as $key => $value ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
-			if ( 'wordpress_logged_in_' === substr( $key, 0, 20 ) ) {
+	public static function extract_username( array $cookies ) {
+		foreach ( $cookies as $key => $value ) {
+			if ( 'wordpress_logged_in_' === substr( $key, 0, 20 ) && is_string( $value ) ) {
 				$cookie_elements = explode( '|', $value );
 				if ( count( $cookie_elements ) !== 4 ) {
 					return false;

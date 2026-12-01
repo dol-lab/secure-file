@@ -17,7 +17,7 @@
 // tags across the site. Nonces expire (breaks caching/shared links), are per-user (breaks shared
 // previews), and wp_verify_nonce() isn't even loaded on the fast path (valid-cookie bypass of WP).
 // CSRF protection is not meaningful here — there is no state change; authorization is enforced by
-// the encrypted/HMAC-signed session cookie (SFile_Cookie) and the secure_file_cookie filter.
+// the HMAC-signed cookie (SFile_Cookie) and the secure_file_cookie filter.
 // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- see note above.
 if ( isset( $_GET['sfile'] ) ) {
 

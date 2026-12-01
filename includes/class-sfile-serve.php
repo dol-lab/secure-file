@@ -67,7 +67,7 @@ class ServeFile {
 			ob_end_clean();
 		}
 
-		$type = $this->mime_type();
+		$type = self::mime_type( $this->abs_path );
 		header( 'Content-Type: ' . $type );
 		if ( in_array( $type, self::ACTIVE_TYPES, true ) ) {
 			// Opened directly, an uploaded page or SVG would run its scripts as the site. Sandboxed, it
@@ -81,16 +81,16 @@ class ServeFile {
 			return;
 		}
 
-		$etag = sprintf( '"%x-%x"', $this->mtime, $this->filesize ); // The format nginx uses for static files.
+		$etag = self::etag( $this->mtime, $this->filesize );
 		$this->send_cache_headers( $etag );
 		header( 'Accept-Ranges: bytes' );
 
-		if ( $this->is_not_modified( $etag ) ) {
+		if ( self::is_not_modified( $etag, $this->mtime, self::header_value( 'HTTP_IF_NONE_MATCH' ), self::header_value( 'HTTP_IF_MODIFIED_SINCE' ) ) ) {
 			header( StatusCodes::httpHeaderFor( 304 ) );
 			return;
 		}
 
-		$range = $this->range( $etag );
+		$range = self::range( self::header_value( 'HTTP_RANGE' ), self::header_value( 'HTTP_IF_RANGE' ), $etag, $this->mtime, $this->filesize );
 		if ( null === $range ) {
 			$this->send( 0, $this->filesize );
 		} elseif ( false === $range ) {
@@ -129,7 +129,7 @@ class ServeFile {
 	 * @return void
 	 */
 	private function send_cache_headers( $etag ) {
-		$versioned = $this->is_versioned();
+		$versioned = self::is_versioned( self::header_value( 'REQUEST_URI' ) );
 		$max_age   = $versioned ? self::MAX_AGE_VERSIONED : self::MAX_AGE;
 		header( 'Cache-Control: private, max-age=' . $max_age . ( $versioned ? ', immutable' : '' ) );
 		// Authorization depends on the cookies, so no shared cache may reuse this response.
@@ -139,20 +139,33 @@ class ServeFile {
 	}
 
 	/**
+	 * The ETag of a file, in the format nginx uses for static files: `"<mtime>-<size>"` in hex.
+	 *
+	 * @param int $mtime    Modification time.
+	 * @param int $filesize Size in bytes.
+	 * @return string
+	 */
+	public static function etag( $mtime, $filesize ) {
+		return sprintf( '"%x-%x"', $mtime, $filesize );
+	}
+
+	/**
 	 * Whether the client's copy is current. If-None-Match wins over If-Modified-Since (RFC 9110, 13.2.2).
 	 *
-	 * @param string $etag The file's ETag.
+	 * @param string $etag              The file's ETag.
+	 * @param int    $mtime             The file's modification time.
+	 * @param string $if_none_match     The If-None-Match header, '' if absent.
+	 * @param string $if_modified_since The If-Modified-Since header, '' if absent.
 	 * @return bool
 	 */
-	private function is_not_modified( $etag ) {
-		$if_none_match = self::header_value( 'HTTP_IF_NONE_MATCH' );
+	public static function is_not_modified( $etag, $mtime, $if_none_match, $if_modified_since ) {
 		if ( '' !== $if_none_match ) {
 			// A list of tags, compared weakly (a proxy that compresses marks them W/).
 			$tags = array_map( 'trim', explode( ',', str_replace( 'W/', '', $if_none_match ) ) );
 			return '*' === $if_none_match || in_array( $etag, $tags, true );
 		}
-		$since = strtotime( self::header_value( 'HTTP_IF_MODIFIED_SINCE' ) );
-		return $since && $since >= $this->mtime;
+		$since = strtotime( $if_modified_since );
+		return $since && $since >= $mtime;
 	}
 
 	/**
@@ -161,43 +174,47 @@ class ServeFile {
 	 * Several ranges would need a multipart body, which nothing reading uploads needs:
 	 * like an invalid range, they are ignored and get the whole file (RFC 9110 allows this).
 	 *
-	 * @param string $etag The file's ETag, for If-Range.
+	 * @param string $range    The Range header, '' if absent.
+	 * @param string $if_range The If-Range header, '' if absent.
+	 * @param string $etag     The file's ETag.
+	 * @param int    $mtime    The file's modification time.
+	 * @param int    $filesize The file's size in bytes.
 	 * @return int[]|false|null Null for the whole file, false if the range lies outside the file.
 	 */
-	private function range( $etag ) {
-		if ( ! preg_match( '/^bytes=(\d*)-(\d*)$/', self::header_value( 'HTTP_RANGE' ), $m ) || '' === $m[1] . $m[2] ) {
+	public static function range( $range, $if_range, $etag, $mtime, $filesize ) {
+		if ( ! preg_match( '/^bytes=(\d*)-(\d*)$/', $range, $m ) || '' === $m[1] . $m[2] ) {
 			return null;
 		}
 		// The client resumes a copy it has: if that copy is outdated, it needs the whole file.
-		$if_range = self::header_value( 'HTTP_IF_RANGE' );
-		if ( '' !== $if_range && $if_range !== $etag && strtotime( $if_range ) !== $this->mtime ) {
+		if ( '' !== $if_range && $if_range !== $etag && strtotime( $if_range ) !== $mtime ) {
 			return null;
 		}
 
 		list( , $first, $last ) = $m;
 		if ( '' === $first ) { // bytes=-n: the last n bytes.
-			return ( (int) $last > 0 && $this->filesize > 0 )
-				? array( max( 0, $this->filesize - (int) $last ), $this->filesize - 1 )
+			return ( (int) $last > 0 && $filesize > 0 )
+				? array( max( 0, $filesize - (int) $last ), $filesize - 1 )
 				: false;
 		}
 		if ( '' !== $last && (int) $last < (int) $first ) {
 			return null;
 		}
-		if ( (int) $first >= $this->filesize ) {
+		if ( (int) $first >= $filesize ) {
 			return false;
 		}
-		$end = '' === $last ? $this->filesize - 1 : min( (int) $last, $this->filesize - 1 );
+		$end = '' === $last ? $filesize - 1 : min( (int) $last, $filesize - 1 );
 		return array( (int) $first, $end );
 	}
 
 	/**
 	 * The mime type, by extension: the file's bytes are never read for it.
 	 *
+	 * @param string $path The file path or name.
 	 * @return string
 	 */
-	private function mime_type() {
+	public static function mime_type( $path ) {
 		$map = new League\MimeTypeDetection\GeneratedExtensionToMimeTypeMap();
-		return $map->lookupMimeType( strtolower( pathinfo( $this->abs_path, PATHINFO_EXTENSION ) ) ) ?? 'application/octet-stream';
+		return $map->lookupMimeType( strtolower( pathinfo( $path, PATHINFO_EXTENSION ) ) ) ?? 'application/octet-stream';
 	}
 
 	/**
@@ -207,11 +224,12 @@ class ServeFile {
 	 *
 	 * Read from REQUEST_URI: the rewrite to `?sfile=` drops the original query from `$_GET`.
 	 *
+	 * @param string $request_uri The request URI.
 	 * @return bool
 	 */
-	private function is_versioned() {
+	public static function is_versioned( $request_uri ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- WordPress may not be loaded.
-		$query = (string) parse_url( self::header_value( 'REQUEST_URI' ), PHP_URL_QUERY );
+		$query = (string) parse_url( $request_uri, PHP_URL_QUERY );
 		parse_str( $query, $params );
 		return isset( $params[ self::VERSION_PARAM ] ) && '' !== $params[ self::VERSION_PARAM ];
 	}

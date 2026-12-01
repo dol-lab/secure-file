@@ -117,6 +117,8 @@ $args['valid_minutes'] = 0; // never cache this in a folder cookie.
 
 One cookie per granted folder: `pv_` and the folder's segments joined by `_` (`pv_sites_123` unlocks `uploads/sites/123/`), path `/`, `HttpOnly`, `SameSite=Strict`. Its value is `<expiry>.<signature>`, about 35 bytes: HMAC-SHA256 over username, cookie name and expiry, keyed by `FILE_SALT` and cut to 128 bits. Nothing in it is secret, so it is signed, not encrypted. The username is the one in the `wordpress_logged_in_*` cookie (`anon` without one), so a cookie stops working once another user logs in; logout deletes all `pv_` cookies. Changing `FILE_SALT` invalidates every cookie, each costs one WordPress boot to replace.
 
+Only a folder whose segments are letters, digits and `-` gets a cookie. `_` joins the segments, and PHP reads `.`, space and `[` in a cookie name as `_` (or an array), so `exports/1_2` and `exports/1.2` would share a name with `exports/1/2`. A filter granting such a folder still grants the request, just without a cookie; lookups skip such folders and try their parents.
+
 Access is decided on the resolved path: `..` and symlinks are resolved first, so the folders checked are the folders the file is served from, and anything outside the uploads directory is refused.
 
 ## What a refused request looks like
@@ -151,10 +153,20 @@ A served file is cached by the browser only (`private`, `Vary: Cookie`: access d
 
 Every request, a 304 included, is a PHP request (the cookie check, and WordPress whenever the cookie has expired), so revalidating on every view (`no-cache`) would cost one PHP request per file per page view. `v` is read from `REQUEST_URI`, as the rewrite to `?sfile=` drops the original query from `$_GET`.
 
- * Review it, try to hack it! :)
+## Tests
+
+`tests/` covers what runs before WordPress: ranges, `If-None-Match`/`If-Modified-Since`, types, the cookie (signature, expiry, names, lookup) and path resolution (`..`, symlinks, NUL bytes). It needs neither WordPress nor a database, only PHPUnit 9:
+
+```sh
+phpunit   # from the plugin directory; phpunit.xml.dist loads tests/bootstrap.php
+```
+
+The functions under test are static and take the request values as arguments; the instance methods read `$_SERVER`/`$_COOKIE` and call them. A new check before WordPress goes into such a function, with its test.
+
+## Ideas
+
  * Automatically write a random salt to file on installation (via.[WP-Api](https://api.wordpress.org/secret-key/1.1/salt/))
- * Write a test to check if things work. Run it after the installation.
- * Write performance tests (widh [siege](http://www.joedog.org/siege-home)?).
+ * Write performance tests (with [siege](http://www.joedog.org/siege-home)?).
 
 
 ## Questions

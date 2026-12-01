@@ -70,7 +70,7 @@ class SFile_Manager {
 	 * ABSPATH in wp_config.php (default): define('ABSPATH', dirname(__FILE__) . '/').
 	 * UPLOADS in wp_config (maybe), relative to ABSPATH: define( 'UPLOADS', 'wp-content/media' ).
 	 *
-	 * @param string $path The requested path, relative to the uploads directory.
+	 * @param mixed $path The requested path, relative to the uploads directory (the raw `sfile` query value).
 	 */
 	public function __construct( $path ) {
 
@@ -83,49 +83,65 @@ class SFile_Manager {
 		 * Defining UPLOADS puts everything in a single folder...
 		 */
 		if ( defined( 'UPLOADS' ) ) {
-			self::$upload_dir = trailingslashit( ABSPATH ) . UPLOADS;
+			self::$upload_dir = rtrim( ABSPATH, '/' ) . '/' . UPLOADS;
 		} else {
 			// same as the default set in default-constants.php.
 			self::$upload_dir = WP_CONTENT_DIR . '/uploads';
 		}
 
-		$relative_path = ltrim( $path, '/' );
+		// Not a string for odd queries like `sfile[]=`: those resolve to the uploads dir and are refused.
+		$relative_path = is_string( $path ) ? $path : '';
 
 		// Known before the path is vetted, because go_away() needs it to pick its answer.
 		$this->filename = basename( $relative_path );
 
-		/**
-		 * Everything below works on the resolved path: realpath() removes '..' and symlinks, so
-		 * the folders the cookie is checked for are the folders the file is served from.
-		 */
-		$uploads_dir = realpath( self::$upload_dir );
+		try {
+			list( $this->abs_path, $this->upload_subdir_arr ) = self::resolve_path( self::$upload_dir, $relative_path );
+		} catch ( UnexpectedValueException $e ) {
+			$this->go_away( $e->getMessage(), $e->getCode() );
+		}
+
+		$this->f_cookie = new SFile_Cookie( $this->upload_subdir_arr );
+	}
+
+	/**
+	 * Resolves a requested path to a file inside the uploads directory.
+	 *
+	 * realpath() removes '..' and symlinks, so the folders the cookie is checked for are
+	 * the folders the file is served from.
+	 *
+	 * @param string $upload_dir    The uploads directory.
+	 * @param string $relative_path The requested path, relative to it.
+	 * @return array The absolute path and its folder's segments below the uploads dir, like array( 'sites', '123' ).
+	 * @throws UnexpectedValueException When refused, with the HTTP status as code.
+	 */
+	public static function resolve_path( $upload_dir, $relative_path ) {
+		$uploads_dir = realpath( $upload_dir );
 		if ( false === $uploads_dir ) {
-			$this->go_away( 'The uploads directory does not exist.', 500 );
+			throw new UnexpectedValueException( 'The uploads directory does not exist.', 500 );
 		}
 		// The separator keeps a sibling like /uploads_malicious/ from passing as part of /uploads/.
 		$uploads_dir .= DIRECTORY_SEPARATOR;
 
 		// realpath() throws on a NUL byte and fails for a path that is not there: both are a 404, not a refusal.
-		$abs_path = str_contains( $relative_path, "\0" ) ? false : realpath( $uploads_dir . $relative_path );
+		$relative_path = ltrim( $relative_path, '/' );
+		$abs_path      = str_contains( $relative_path, "\0" ) ? false : realpath( $uploads_dir . $relative_path );
 		if ( false === $abs_path ) {
-			$this->go_away( '404 - File not found.', 404 );
+			throw new UnexpectedValueException( '404 - File not found.', 404 );
 		}
 		if ( ! str_starts_with( $abs_path, $uploads_dir ) ) {
-			$this->go_away( 'Path traversal detected.', 403 );
+			throw new UnexpectedValueException( 'Path traversal detected.', 403 );
 		}
 		if ( ! is_file( $abs_path ) ) {
-			$this->go_away( '404 - File not found.', 404 );
-		}
-		$this->abs_path = $abs_path;
-
-		$this->upload_subdir_arr = explode( DIRECTORY_SEPARATOR, substr( $abs_path, strlen( $uploads_dir ) ) );
-		array_pop( $this->upload_subdir_arr ); // The file itself.
-
-		if ( ! $this->upload_subdir_arr ) {
-			$this->go_away( 'Looks like you added a file directly to the uploads dir. don\'t like that. Make a subfolder ;)' );
+			throw new UnexpectedValueException( '404 - File not found.', 404 );
 		}
 
-		$this->f_cookie = new SFile_Cookie( $this->upload_subdir_arr );
+		$segments = explode( DIRECTORY_SEPARATOR, substr( $abs_path, strlen( $uploads_dir ) ) );
+		array_pop( $segments ); // The file itself.
+		if ( ! $segments ) {
+			throw new UnexpectedValueException( 'Files directly in the uploads directory are not served: access is granted per folder.', 403 );
+		}
+		return array( $abs_path, $segments );
 	}
 
 	/**
