@@ -13,6 +13,15 @@ require_once dirname( __DIR__ ) . '/vendor/autoload.php';
  */
 class ServeFile {
 
+	/** @var string Query parameter that marks a URL as versioned (`file.pdf?v=<mtime>`). */
+	const VERSION_PARAM = 'v';
+
+	/** @var int Seconds a versioned URL may be cached: its content never changes. */
+	const MAX_AGE_VERSIONED = 31536000;
+
+	/** @var int Seconds an unversioned URL may be cached: how long a replaced file can show stale. */
+	const MAX_AGE = 3600;
+
 	/**
 	 * Absolute path to the file.
 	 *
@@ -161,8 +170,9 @@ class ServeFile {
 
 		$last_modified = gmdate( 'D, d M Y H:i:s', @filemtime( $this->abs_path ) );
 		$etag          = '"' . md5( $last_modified ) . '"';
-		$max_age       = 2592000;
-		header( 'Cache-Control: private, max-age=' . $max_age );
+		$versioned     = $this->is_versioned();
+		$max_age       = $versioned ? self::MAX_AGE_VERSIONED : self::MAX_AGE;
+		header( 'Cache-Control: private, max-age=' . $max_age . ( $versioned ? ', immutable' : '' ) );
 		// Authorization depends on the cookies, so no shared cache may reuse this response.
 		header( 'Vary: Cookie' );
 		header( "Last-Modified: $last_modified GMT" );
@@ -192,5 +202,21 @@ class ServeFile {
 			header( StatusCodes::httpHeaderFor( 304 ) );
 			exit;
 		}
+	}
+
+	/**
+	 * Whether the request names a version of the file. Whoever renders such a URL changes the
+	 * version when the file changes, so the browser may keep it for good; a bare URL (as written
+	 * into post content) has to be checked again soon, or a file replaced under it shows stale.
+	 *
+	 * Read from REQUEST_URI: the rewrite to `?sfile=` drops the original query from `$_GET`.
+	 *
+	 * @return bool
+	 */
+	private function is_versioned() {
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput, WordPress.WP.AlternativeFunctions.parse_url_parse_url -- only parsed for one parameter; WordPress may not be loaded.
+		$query = (string) parse_url( isset( $_SERVER['REQUEST_URI'] ) ? $_SERVER['REQUEST_URI'] : '', PHP_URL_QUERY );
+		parse_str( $query, $params );
+		return isset( $params[ self::VERSION_PARAM ] ) && '' !== $params[ self::VERSION_PARAM ];
 	}
 }

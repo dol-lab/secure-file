@@ -131,7 +131,15 @@ define( 'SFILE_ERROR_IMAGE', WP_CONTENT_DIR . '/no-access.png' );
 
 It is served as-is, without a message. If it is unreadable, the generated image is used.
 
-## Todos
+## Caching
+
+A served file is cached by the browser only (`private`, `Vary: Cookie`: access depends on the cookie), with `ETag` and `Last-Modified` for a cheap 304 once it is stale. How long it stays fresh depends on the URL:
+
+- **Versioned** (`file.pdf?v=<anything>`): a year, `immutable`. Whoever renders the URL must change `v` when the file changes, e.g. to its modification time.
+- **Bare** (`file.pdf`): an hour (`ServeFile::MAX_AGE`). URLs written into post content have no version, so a file replaced under the same name shows stale for at most that long.
+
+Every request, a 304 included, is a PHP request (the cookie check, and WordPress whenever the cookie has expired), so revalidating on every view (`no-cache`) would cost one PHP request per file per page view. `v` is read from `REQUEST_URI`, as the rewrite to `?sfile=` drops the original query from `$_GET`.
+
  * Review it, try to hack it! :)
  * Automatically write a random salt to file on installation (via.[WP-Api](https://api.wordpress.org/secret-key/1.1/salt/))
  * Write a test to check if things work. Run it after the installation.
